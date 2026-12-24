@@ -11,6 +11,8 @@
 #define INV_SQRT2 0.70710678118654752440
 #define GOLDEN_PHI 0.61803398874989484820
 #define GOLDEN_ITERS 28
+#define TREND_ITERS 10
+#define FINAL_GLM_ITERS 10
 #define MAGIC_LEN 8
 
 static const char EXPECTED_MAGIC[MAGIC_LEN] = {'C', '2', 'S', 'D', 'E', 'Q', '0', '1'};
@@ -38,18 +40,6 @@ static int cmp_indexed_pval_asc(const void *a, const void *b) {
     return (ia->idx > ib->idx) - (ia->idx < ib->idx);
 }
 
-static int cmp_indexed_absstat_desc(const void *a, const void *b) {
-    const IndexedDouble *ia = (const IndexedDouble *)a;
-    const IndexedDouble *ib = (const IndexedDouble *)b;
-    if (ia->val > ib->val) {
-        return -1;
-    }
-    if (ia->val < ib->val) {
-        return 1;
-    }
-    return (ia->idx > ib->idx) - (ia->idx < ib->idx);
-}
-
 static double median_inplace(double *arr, size_t n) {
     if (n == 0) {
         return NAN;
@@ -63,198 +53,82 @@ static double median_inplace(double *arr, size_t n) {
 
 static double trigamma(double x) {
     double acc = 0.0;
-    while (x < 10.0) {
+    while (x < 8.0) {
         acc += 1.0 / (x * x);
         x += 1.0;
     }
     double r = 1.0 / x;
     double r2 = r * r;
-    double series = r + 0.5 * r2 +
-                    r2 * r * (1.0 / 6.0 - r2 * (1.0 / 30.0 - r2 * (1.0 / 42.0 - r2 * (1.0 / 30.0 - r2 * (5.0 / 66.0)))));
-    return acc + series;
+    double r3 = r * r2;
+    double r5 = r3 * r2;
+    return acc + r + 0.5 * r2 + (1.0 / 6.0) * r3 - (1.0 / 30.0) * r5;
 }
 
-static double nb_nll_sum(const uint32_t *k_row, const double *mu_row, size_t m, double alpha) {
-    double inv_a = 1.0 / alpha;
-    double lg_inv_a = lgamma(inv_a);
-    double nll = 0.0;
-    for (size_t j = 0; j < m; ++j) {
-        double k = (double)k_row[j];
-        double mu = mu_row[j];
-        double a_mu = alpha * mu;
-        nll -= lgamma(k + inv_a) - lg_inv_a - lgamma(k + 1.0);
-        nll += (inv_a + k) * log1p(a_mu);
-        if (k > 0.0) {
-            nll -= k * log(a_mu);
-        }
-    }
-    return nll;
-}
-
-static void fit_nb_glm_2col(
-    const uint32_t *k_row,
+static inline void fill_mu_tmp(
+    double m0_g,
+    double m1_g,
     const double *sf,
-    const double *x_mat,
+    const double *x1,
     size_t m,
-    double alpha,
-    double *beta0_out,
-    double *beta1_out,
-    double *mu_out,
-    double *se1_out
+    double *mu_tmp,
+    double *log_mu_tmp
 ) {
-    /* Initialize beta using OLS on log(k / sf + 0.1) matching Love et al. (2014) / PyDESeq2. */
-    double s00 = 0.0, s01 = 0.0, s11 = 0.0;
-    double r0 = 0.0, r1 = 0.0;
     for (size_t j = 0; j < m; ++j) {
-        double x0 = x_mat[2 * j];
-        double x1 = x_mat[2 * j + 1];
-        double y = log((double)k_row[j] / sf[j] + 0.1);
-        s00 += x0 * x0;
-        s01 += x0 * x1;
-        s11 += x1 * x1;
-        r0 += x0 * y;
-        r1 += x1 * y;
-    }
-    double det = s00 * s11 - s01 * s01;
-    double b0 = 0.0, b1 = 0.0;
-    if (fabs(det) > 1e-24) {
-        b0 = (s11 * r0 - s01 * r1) / det;
-        b1 = (-s01 * r0 + s00 * r1) / det;
-    }
-
-    double ridge = 1e-6;
-    double dev = 1000.0;
-    double dev_ratio = 1.0;
-    double mu_work[64];
-    double *mu_cur = (m <= 64) ? mu_work : (double *)malloc(m * sizeof(double));
-    if (!mu_cur) {
-        return;
-    }
-
-    for (size_t j = 0; j < m; ++j) {
-        double eta = b0 * x_mat[2 * j] + b1 * x_mat[2 * j + 1];
-        if (eta > 30.0) {
-            eta = 30.0;
-        } else if (eta < -30.0) {
-            eta = -30.0;
+        double mean_g = (x1[j] == 0.0) ? m0_g : m1_g;
+        double mu = mean_g * sf[j];
+        if (mu < MIN_MU) {
+            mu = MIN_MU;
         }
-        double mu = sf[j] * exp(eta);
-        mu_cur[j] = (mu < MIN_MU) ? MIN_MU : mu;
-    }
-
-    for (int iter = 0; iter < 100 && dev_ratio > 1e-8; ++iter) {
-        double a00 = ridge, a01 = 0.0, a11 = ridge;
-        double rhs0 = 0.0, rhs1 = 0.0;
-        for (size_t j = 0; j < m; ++j) {
-            double x0 = x_mat[2 * j];
-            double x1 = x_mat[2 * j + 1];
-            double mu = mu_cur[j];
-            double w = mu / (1.0 + alpha * mu);
-            double z = log(mu / sf[j]) + ((double)k_row[j] - mu) / mu;
-            a00 += w * x0 * x0;
-            a01 += w * x0 * x1;
-            a11 += w * x1 * x1;
-            rhs0 += w * x0 * z;
-            rhs1 += w * x1 * z;
-        }
-        double idet = a00 * a11 - a01 * a01;
-        if (idet <= 1e-30 || !isfinite(idet)) {
-            break;
-        }
-        double nb0 = (a11 * rhs0 - a01 * rhs1) / idet;
-        double nb1 = (-a01 * rhs0 + a00 * rhs1) / idet;
-        if (fabs(nb0) > 30.0 || fabs(nb1) > 30.0 || !isfinite(nb0) || !isfinite(nb1)) {
-            break;
-        }
-        b0 = nb0;
-        b1 = nb1;
-        for (size_t j = 0; j < m; ++j) {
-            double eta = b0 * x_mat[2 * j] + b1 * x_mat[2 * j + 1];
-            double mu = sf[j] * exp(eta);
-            mu_cur[j] = (mu < MIN_MU) ? MIN_MU : mu;
-        }
-        double old_dev = dev;
-        dev = -2.0 * nb_nll_sum(k_row, mu_cur, m, alpha);
-        dev_ratio = fabs(dev - old_dev) / (fabs(dev) + 0.1);
-    }
-
-    double f00 = ridge, f01 = 0.0, f11 = ridge;
-    for (size_t j = 0; j < m; ++j) {
-        double x0 = x_mat[2 * j];
-        double x1 = x_mat[2 * j + 1];
-        double mu = mu_cur[j];
-        if (mu_out != NULL) {
-            double eta = b0 * x0 + b1 * x1;
-            double mu_raw = sf[j] * exp(eta);
-            mu_out[j] = (mu_raw < MIN_MU) ? MIN_MU : mu_raw;
-        }
-        double w = mu / (1.0 + alpha * mu);
-        f00 += w * x0 * x0;
-        f01 += w * x0 * x1;
-        f11 += w * x1 * x1;
-    }
-
-    double se1 = NAN;
-    double fdet = f00 * f11 - f01 * f01;
-    if (fdet > 1e-30 && isfinite(fdet)) {
-        double var1 = f00 / fdet;
-        if (var1 > 0.0 && isfinite(var1)) {
-            se1 = sqrt(var1);
-        }
-    }
-    if (beta0_out != NULL) {
-        *beta0_out = b0;
-    }
-    if (beta1_out != NULL) {
-        *beta1_out = b1;
-    }
-    if (se1_out != NULL) {
-        *se1_out = se1;
-    }
-    if (mu_cur != mu_work) {
-        free(mu_cur);
+        mu_tmp[j] = mu;
+        log_mu_tmp[j] = log(mu);
     }
 }
 
-static double cox_reid_apl(
-    double log_alpha,
+static inline double cox_reid_apl(
+    double u,
     const uint32_t *k_row,
-    const double *mu_row,
-    const double *x_mat,
+    const double *mu_tmp,
+    const double *log_mu_tmp,
+    const double *x1,
     size_t m,
-    double prior_log_disp,
-    double prior_var,
+    double log_tr,
+    double inv_2prior_var,
     int use_prior
 ) {
-    double alpha = exp(log_alpha);
+    double alpha = exp(u);
     double inv_a = 1.0 / alpha;
     double lg_inv_a = lgamma(inv_a);
     double ll = 0.0;
-    double f00 = 0.0, f01 = 0.0, f11 = 0.0;
+    double w00 = 0.0, w01 = 0.0, w11 = 0.0;
 
     for (size_t j = 0; j < m; ++j) {
-        double k = (double)k_row[j];
-        double mu = mu_row[j] > MIN_MU ? mu_row[j] : MIN_MU;
-        double a_mu = alpha * mu;
-        ll += lgamma(k + inv_a) - lg_inv_a - (k + inv_a) * log1p(a_mu) + k * log(a_mu);
-        double w = mu / (1.0 + a_mu);
-        double x0 = x_mat[2 * j];
-        double x1 = x_mat[2 * j + 1];
-        f00 += w * x0 * x0;
-        f01 += w * x0 * x1;
-        f11 += w * x1 * x1;
+        double mu = mu_tmp[j];
+        double one_plus_am = 1.0 + alpha * mu;
+        double w = mu / one_plus_am;
+        double x1_j = x1[j];
+        w00 += w;
+        w01 += w * x1_j;
+        w11 += w * x1_j * x1_j;
+
+        double log1pam = log(one_plus_am);
+        ll -= inv_a * log1pam;
+
+        uint32_t kj = k_row[j];
+        if (kj != 0U) {
+            double k = (double)kj;
+            ll += (lgamma(k + inv_a) - lg_inv_a) + k * (u + log_mu_tmp[j] - log1pam);
+        }
     }
 
-    double det = f00 * f11 - f01 * f01;
-    if (det > 1e-30 && isfinite(det)) {
-        ll -= 0.5 * log(det);
-    } else {
-        ll -= 1e6;
+    double det = w00 * w11 - w01 * w01;
+    if (det < 1e-300) {
+        det = 1e-300;
     }
+    ll -= 0.5 * log(det);
 
     if (use_prior) {
-        double d = log_alpha - prior_log_disp;
-        ll -= 0.5 * (d * d) / prior_var;
+        double d = u - log_tr;
+        ll -= d * d * inv_2prior_var;
     }
     return ll;
 }
@@ -263,107 +137,81 @@ static double maximize_log_disp_golden(
     double lo,
     double hi,
     const uint32_t *k_row,
-    const double *mu_row,
-    const double *x_mat,
+    const double *mu_tmp,
+    const double *log_mu_tmp,
+    const double *x1,
     size_t m,
-    double prior_log_disp,
-    double prior_var,
+    double log_tr,
+    double inv_2prior_var,
     int use_prior
 ) {
     double a = lo;
     double b = hi;
     double c = b - GOLDEN_PHI * (b - a);
     double d = a + GOLDEN_PHI * (b - a);
-    double fc = cox_reid_apl(c, k_row, mu_row, x_mat, m, prior_log_disp, prior_var, use_prior);
-    double fd = cox_reid_apl(d, k_row, mu_row, x_mat, m, prior_log_disp, prior_var, use_prior);
+    double fc = cox_reid_apl(c, k_row, mu_tmp, log_mu_tmp, x1, m, log_tr, inv_2prior_var, use_prior);
+    double fd = cox_reid_apl(d, k_row, mu_tmp, log_mu_tmp, x1, m, log_tr, inv_2prior_var, use_prior);
 
     for (int i = 0; i < GOLDEN_ITERS; ++i) {
-        if (fc < fd) {
+        if (fc <= fd) {
             a = c;
             c = d;
             fc = fd;
             d = a + GOLDEN_PHI * (b - a);
-            fd = cox_reid_apl(d, k_row, mu_row, x_mat, m, prior_log_disp, prior_var, use_prior);
+            fd = cox_reid_apl(d, k_row, mu_tmp, log_mu_tmp, x1, m, log_tr, inv_2prior_var, use_prior);
         } else {
             b = d;
             d = c;
             fd = fc;
             c = b - GOLDEN_PHI * (b - a);
-            fc = cox_reid_apl(c, k_row, mu_row, x_mat, m, prior_log_disp, prior_var, use_prior);
+            fc = cox_reid_apl(c, k_row, mu_tmp, log_mu_tmp, x1, m, log_tr, inv_2prior_var, use_prior);
         }
     }
-    return exp(0.5 * (a + b));
+    return 0.5 * (a + b);
 }
 
-static void fit_gamma_trend(
+static void fit_gamma_trend_fixed(
     const double *base_mean,
-    const double *disp_mle,
+    const double *alpha_arr,
     size_t g_count,
     double *a0_out,
     double *a1_out
 ) {
     double a0 = 0.1;
     double a1 = 1.0;
-    double min_y = 100.0 * MIN_DISP;
 
-    for (int outer = 0; outer < 10; ++outer) {
-        double prev_a0 = a0;
-        double prev_a1 = a1;
-        for (int iter = 0; iter < 30; ++iter) {
-            double s00 = 0.0, s01 = 0.0, s11 = 0.0;
-            double r0 = 0.0, r1 = 0.0;
-            size_t used = 0;
-            for (size_t g = 0; g < g_count; ++g) {
-                double bm = base_mean[g];
-                double y = disp_mle[g];
-                if (bm <= 0.0 || y <= min_y || !isfinite(y)) {
-                    continue;
-                }
-                double inv_bm = 1.0 / bm;
-                double mu = a0 + a1 * inv_bm;
-                if (mu <= 1e-12 || !isfinite(mu)) {
-                    mu = 1e-12;
-                }
-                /* Gamma IRLS with identity link: w = 1 / mu^2, z = y. */
-                double w = 1.0 / (mu * mu);
-                /* Match DESeq2 outlier guard: drop extreme ratios relative to current fit on outer > 0. */
-                if (outer > 0 && (y / mu) > 10.0) {
-                    continue;
-                }
-                s00 += w;
-                s01 += w * inv_bm;
-                s11 += w * inv_bm * inv_bm;
-                r0 += w * y;
-                r1 += w * inv_bm * y;
-                used++;
+    for (int iter = 0; iter < TREND_ITERS; ++iter) {
+        double s00 = 0.0, s01 = 0.0, s11 = 0.0;
+        double r0 = 0.0, r1 = 0.0;
+        for (size_t g = 0; g < g_count; ++g) {
+            double y = alpha_arr[g];
+            if (y <= 1e-6) {
+                continue;
             }
-            if (used < 2) {
-                break;
+            double bm = base_mean[g];
+            if (bm <= 0.0) {
+                continue;
             }
-            double det = s00 * s11 - s01 * s01;
-            if (det <= 1e-30 || !isfinite(det)) {
-                break;
+            double inv_m = 1.0 / bm;
+            double tr = a0 + a1 * inv_m;
+            double ratio = y / tr;
+            if (ratio <= 1e-4 || ratio >= 15.0) {
+                continue;
             }
-            double na0 = (s11 * r0 - s01 * r1) / det;
-            double na1 = (-s01 * r0 + s00 * r1) / det;
-            if (!isfinite(na0) || !isfinite(na1)) {
-                break;
-            }
-            if (na0 <= 1e-8) {
-                na0 = 1e-8;
-            }
-            if (na1 <= 1e-8) {
-                na1 = 1e-8;
-            }
-            double delta = fabs(na0 - a0) / (fabs(a0) + 1e-12) + fabs(na1 - a1) / (fabs(a1) + 1e-12);
-            a0 = na0;
-            a1 = na1;
-            if (delta < 1e-9) {
-                break;
-            }
+            double w = 1.0 / (tr * tr);
+            double w_invm = w * inv_m;
+            s00 += w;
+            s01 += w_invm;
+            s11 += w_invm * inv_m;
+            r0 += w * y;
+            r1 += w_invm * y;
         }
-        if (fabs(a0 - prev_a0) / (fabs(prev_a0) + 1e-12) + fabs(a1 - prev_a1) / (fabs(prev_a1) + 1e-12) < 1e-7) {
-            break;
+        double det = s00 * s11 - s01 * s01;
+        if (det > 1e-30) {
+            double na0 = (s11 * r0 - s01 * r1) / det;
+            double na1 = (s00 * r1 - s01 * r0) / det;
+            a0 = (na0 > 1e-4) ? na0 : 1e-4;
+            a1 = (na1 > 1e-4) ? na1 : 1e-4;
         }
     }
 
@@ -407,9 +255,10 @@ int main(int argc, char **argv) {
     size_t G = (size_t)g_u64;
     size_t M = (size_t)m_u64;
     size_t P = (size_t)p_u64;
-    double max_disp = fmax(10.0, (double)M);
-    double log_disp_min = log(MIN_DISP);
-    double log_disp_max = log(max_disp);
+    double inv_m = 1.0 / (double)M;
+    double u_lo = log(MIN_DISP);
+    double u_hi = log(fmax(10.0, (double)M));
+    double ln_half = log(MIN_MU);
 
     double *x_mat = (double *)malloc(M * P * sizeof(double));
     uint32_t *counts = (uint32_t *)malloc(G * M * sizeof(uint32_t));
@@ -431,204 +280,253 @@ int main(int argc, char **argv) {
     }
     fclose(fp);
 
-    double *sf = (double *)calloc(M, sizeof(double));
-    double *log_gmean = (double *)malloc(G * sizeof(double));
-    unsigned char *valid_sf = (unsigned char *)calloc(G, 1);
-    double *ratios = (double *)malloc(G * sizeof(double));
+    double *sf = (double *)malloc(M * sizeof(double));
+    double *log_sf = (double *)malloc(M * sizeof(double));
+    double *x1 = (double *)malloc(M * sizeof(double));
+    double *mu_tmp = (double *)malloc(M * sizeof(double));
+    double *log_mu_tmp = (double *)malloc(M * sizeof(double));
 
-    double *base_mean = (double *)calloc(G, sizeof(double));
-    double *mu_buf = (double *)malloc(M * sizeof(double));
-    double *disp_mle = (double *)malloc(G * sizeof(double));
-    double *disp_fit = (double *)malloc(G * sizeof(double));
-    double *disp_final = (double *)malloc(G * sizeof(double));
+    double *geo_log = (double *)malloc(G * sizeof(double));
+    size_t *idx_buf = (size_t *)malloc(G * sizeof(size_t));
+    double *sort_buf = (double *)malloc(G * sizeof(double));
+
+    double *base_mean = (double *)malloc(G * sizeof(double));
+    double *m0 = (double *)malloc(G * sizeof(double));
+    double *m1 = (double *)malloc(G * sizeof(double));
+    double *alpha_arr = (double *)malloc(G * sizeof(double));
+    double *u_mle = (double *)malloc(G * sizeof(double));
 
     double *lfc = (double *)malloc(G * sizeof(double));
     double *lfc_se = (double *)malloc(G * sizeof(double));
     double *stat = (double *)malloc(G * sizeof(double));
     double *pval = (double *)malloc(G * sizeof(double));
     double *padj = (double *)malloc(G * sizeof(double));
-
-    double *resids = (double *)malloc(G * sizeof(double));
-    double *abs_resids = (double *)malloc(G * sizeof(double));
     IndexedDouble *pval_order = (IndexedDouble *)malloc(G * sizeof(IndexedDouble));
-    IndexedDouble *top_order = (IndexedDouble *)malloc(G * sizeof(IndexedDouble));
 
-    if (!sf || !log_gmean || !valid_sf || !ratios || !base_mean || !mu_buf ||
-        !disp_mle || !disp_fit || !disp_final || !lfc || !lfc_se || !stat ||
-        !pval || !padj || !resids || !abs_resids || !pval_order || !top_order) {
+    if (!sf || !log_sf || !x1 || !mu_tmp || !log_mu_tmp ||
+        !geo_log || !idx_buf || !sort_buf ||
+        !base_mean || !m0 || !m1 || !alpha_arr || !u_mle ||
+        !lfc || !lfc_se || !stat || !pval || !padj || !pval_order) {
         fprintf(stderr, "Error: workspace allocation failed\n");
         return 7;
     }
 
+    size_t n0 = 0, n1 = 0;
+    for (size_t j = 0; j < M; ++j) {
+        x1[j] = x_mat[j * P + 1];
+        if (x1[j] == 0.0) {
+            n0++;
+        } else {
+            n1++;
+        }
+    }
+    double inv_n0 = 1.0 / (n0 > 0 ? (double)n0 : 1.0);
+    double inv_n1 = 1.0 / (n1 > 0 ? (double)n1 : 1.0);
+
     /* Stage 1: Median-of-ratios size factors */
+    size_t n_pos = 0;
     for (size_t g = 0; g < G; ++g) {
         const uint32_t *row = counts + g * M;
         int all_pos = 1;
         double sum_log = 0.0;
         for (size_t j = 0; j < M; ++j) {
-            if (row[j] == 0) {
+            if (row[j] == 0U) {
                 all_pos = 0;
                 break;
             }
             sum_log += log((double)row[j]);
         }
         if (all_pos) {
-            valid_sf[g] = 1;
-            log_gmean[g] = sum_log / (double)M;
+            geo_log[n_pos] = sum_log * inv_m;
+            idx_buf[n_pos] = g;
+            n_pos++;
         }
     }
 
     for (size_t j = 0; j < M; ++j) {
-        size_t n_valid = 0;
-        for (size_t g = 0; g < G; ++g) {
-            if (valid_sf[g]) {
-                ratios[n_valid++] = log((double)counts[g * M + j]) - log_gmean[g];
+        if (n_pos == 0) {
+            sf[j] = 1.0;
+            log_sf[j] = 0.0;
+        } else {
+            for (size_t i = 0; i < n_pos; ++i) {
+                size_t g = idx_buf[i];
+                sort_buf[i] = log((double)counts[g * M + j]) - geo_log[i];
+            }
+            double med = median_inplace(sort_buf, n_pos);
+            log_sf[j] = med;
+            sf[j] = exp(med);
+        }
+    }
+
+    /* Stage 2: BaseMean, closed-form group means (m0, m1), single Cox-Reid APL golden-section MLE */
+    for (size_t g = 0; g < G; ++g) {
+        const uint32_t *row = counts + g * M;
+        double sum_all = 0.0;
+        double sum0 = 0.0;
+        double sum1 = 0.0;
+        for (size_t j = 0; j < M; ++j) {
+            double q = (double)row[j] / sf[j];
+            sum_all += q;
+            if (x1[j] == 0.0) {
+                sum0 += q;
+            } else {
+                sum1 += q;
             }
         }
-        sf[j] = (n_valid > 0) ? exp(median_inplace(ratios, n_valid)) : 1.0;
-    }
+        base_mean[g] = sum_all * inv_m;
+        m0[g] = sum0 * inv_n0;
+        m1[g] = sum1 * inv_n1;
 
-    for (size_t g = 0; g < G; ++g) {
-        const uint32_t *row = counts + g * M;
-        double sum_norm = 0.0;
-        for (size_t j = 0; j < M; ++j) {
-            sum_norm += (double)row[j] / sf[j];
-        }
-        base_mean[g] = sum_norm / (double)M;
-    }
-
-    /* Stage 2 & 3: Initial 2x2 NB-GLM IRLS + Cox-Reid APL dispersion MLE */
-    for (size_t g = 0; g < G; ++g) {
-        const uint32_t *row = counts + g * M;
-        if (base_mean[g] <= 0.0) {
-            disp_mle[g] = NAN;
-            continue;
-        }
-        /* Moment-based rough dispersion initialization */
-        double var_sum = 0.0;
-        for (size_t j = 0; j < M; ++j) {
-            double d = (double)row[j] / sf[j] - base_mean[g];
-            var_sum += d * d;
-        }
-        double var_norm = var_sum / (double)(M - 1);
-        double rough_alpha = (var_norm - base_mean[g]) / (base_mean[g] * base_mean[g]);
-        if (rough_alpha < MIN_DISP) {
-            rough_alpha = 0.1;
-        } else if (rough_alpha > max_disp) {
-            rough_alpha = max_disp;
-        }
-
-        fit_nb_glm_2col(row, sf, x_mat, M, rough_alpha, NULL, NULL, mu_buf, NULL);
-        disp_mle[g] = maximize_log_disp_golden(
-            log_disp_min, log_disp_max, row, mu_buf, x_mat, M, 0.0, 1.0, 0
+        fill_mu_tmp(m0[g], m1[g], sf, x1, M, mu_tmp, log_mu_tmp);
+        double u_best = maximize_log_disp_golden(
+            u_lo, u_hi, row, mu_tmp, log_mu_tmp, x1, M, 0.0, 0.0, 0
         );
-        /* Refine mu with MLE dispersion and re-optimize once for tighter parity with DESeq2 */
-        fit_nb_glm_2col(row, sf, x_mat, M, disp_mle[g], NULL, NULL, mu_buf, NULL);
-        disp_mle[g] = maximize_log_disp_golden(
-            log_disp_min, log_disp_max, row, mu_buf, x_mat, M, 0.0, 1.0, 0
-        );
+        u_mle[g] = u_best;
+        alpha_arr[g] = exp(u_best);
     }
 
-    /* Stage 4: Gamma-IRLS parametric trend a0 + a1 / baseMean */
+    /* Stage 3: Fixed 10-iteration Gamma-IRLS parametric trend (ratio cutoff 15.0) & prior variance */
     double trend_a0 = 0.1, trend_a1 = 1.0;
-    fit_gamma_trend(base_mean, disp_mle, G, &trend_a0, &trend_a1);
+    fit_gamma_trend_fixed(base_mean, alpha_arr, G, &trend_a0, &trend_a1);
 
-    /* Stage 5: MAD + exact trigamma prior variance + MAP shrinkage with 2-SD outlier guard */
-    double min_y = 100.0 * MIN_DISP;
     size_t n_resid = 0;
     for (size_t g = 0; g < G; ++g) {
-        if (base_mean[g] > 0.0) {
-            double df = trend_a0 + trend_a1 / base_mean[g];
-            if (df < MIN_DISP) {
-                df = MIN_DISP;
-            }
-            disp_fit[g] = df;
-            if (isfinite(disp_mle[g]) && disp_mle[g] > min_y) {
-                resids[n_resid++] = log(disp_mle[g]) - log(df);
-            }
-        } else {
-            disp_fit[g] = NAN;
+        if (alpha_arr[g] > 1e-6 && base_mean[g] > 0.0) {
+            double log_tr = log(trend_a0 + trend_a1 / base_mean[g]);
+            sort_buf[n_resid++] = u_mle[g] - log_tr;
         }
     }
 
-    double var_log_disp = MIN_PRIOR_VAR;
+    double s_lr = MIN_PRIOR_VAR;
     double prior_var = MIN_PRIOR_VAR;
     if (n_resid > 0) {
-        double med_r = median_inplace(resids, n_resid);
+        double med_r = median_inplace(sort_buf, n_resid);
         for (size_t i = 0; i < n_resid; ++i) {
-            abs_resids[i] = fabs(resids[i] - med_r);
+            sort_buf[i] = fabs(sort_buf[i] - med_r);
         }
-        double mad_r = 1.4826 * median_inplace(abs_resids, n_resid);
-        var_log_disp = mad_r * mad_r;
-        double exp_var = trigamma(0.5 * (double)(M - P));
-        prior_var = fmax(var_log_disp - exp_var, MIN_PRIOR_VAR);
+        double mad_r = median_inplace(sort_buf, n_resid);
+        s_lr = 1.4826 * mad_r;
+        double df = (M > P) ? (double)(M - P) : 1.0;
+        double exp_var = trigamma(0.5 * df);
+        prior_var = fmax(s_lr * s_lr - exp_var, MIN_PRIOR_VAR);
+    }
+    double inv_2prior_var = 1.0 / (2.0 * prior_var);
+
+    /* Stage 4: Empirical Bayes MAP dispersion shrinkage (single golden-section search, 2-SD outlier guard) */
+    double outlier_shift = 2.0 * s_lr;
+    for (size_t g = 0; g < G; ++g) {
+        double bm_c = (base_mean[g] > 1e-6) ? base_mean[g] : 1e-6;
+        double log_tr = log(trend_a0 + trend_a1 / bm_c);
+        if (u_mle[g] > log_tr + outlier_shift) {
+            continue;
+        }
+        const uint32_t *row = counts + g * M;
+        fill_mu_tmp(m0[g], m1[g], sf, x1, M, mu_tmp, log_mu_tmp);
+        double u_map = maximize_log_disp_golden(
+            u_lo, u_hi, row, mu_tmp, log_mu_tmp, x1, M, log_tr, inv_2prior_var, 1
+        );
+        alpha_arr[g] = exp(u_map);
     }
 
-    double outlier_shift = 2.0 * sqrt(var_log_disp);
+    /* Stage 5: Final fixed 10-iteration 2x2 NB-GLM IRLS, Wald test, erfc p-value, single BH sort */
     for (size_t g = 0; g < G; ++g) {
         const uint32_t *row = counts + g * M;
-        if (base_mean[g] <= 0.0 || !isfinite(disp_mle[g])) {
-            disp_final[g] = NAN;
-            continue;
-        }
-        double log_fit = log(disp_fit[g]);
-        double log_mle = log(disp_mle[g]);
-        if (log_mle > log_fit + outlier_shift) {
-            disp_final[g] = disp_mle[g];
-        } else {
-            fit_nb_glm_2col(row, sf, x_mat, M, disp_mle[g], NULL, NULL, mu_buf, NULL);
-            disp_final[g] = maximize_log_disp_golden(
-                log_disp_min, log_disp_max, row, mu_buf, x_mat, M, log_fit, prior_var, 1
-            );
-        }
-    }
+        double alpha = alpha_arr[g];
+        double b0 = log((m0[g] > 0.1) ? m0[g] : 0.1);
+        double b1 = log((m1[g] > 0.1) ? m1[g] : 0.1) - b0;
 
-    /* Stage 6: Final NB-GLM IRLS, Wald SE/stat, p-value, BH FDR */
-    size_t n_valid_pval = 0;
-    size_t n_valid_top = 0;
-    for (size_t g = 0; g < G; ++g) {
-        if (base_mean[g] <= 0.0 || !isfinite(disp_final[g])) {
-            lfc[g] = NAN;
-            lfc_se[g] = NAN;
-            stat[g] = NAN;
-            pval[g] = NAN;
-            padj[g] = NAN;
-            continue;
-        }
-        double b0 = 0.0, b1 = 0.0, se1 = NAN;
-        fit_nb_glm_2col(counts + g * M, sf, x_mat, M, disp_final[g], &b0, &b1, NULL, &se1);
-        (void)b0;
-        if (isfinite(se1) && se1 > 0.0) {
-            double z = b1 / se1;
-            lfc[g] = b1 * INV_LN2;
-            lfc_se[g] = se1 * INV_LN2;
-            stat[g] = z;
-            pval[g] = erfc(fabs(z) * INV_SQRT2);
-            pval_order[n_valid_pval].idx = g;
-            pval_order[n_valid_pval].val = pval[g];
-            n_valid_pval++;
-            top_order[n_valid_top].idx = g;
-            top_order[n_valid_top].val = fabs(z);
-            n_valid_top++;
-        } else {
-            lfc[g] = NAN;
-            lfc_se[g] = NAN;
-            stat[g] = NAN;
-            pval[g] = NAN;
-            padj[g] = NAN;
-        }
-    }
-
-    if (n_valid_pval > 0) {
-        qsort(pval_order, n_valid_pval, sizeof(IndexedDouble), cmp_indexed_pval_asc);
-        double running_min = 1.0;
-        for (size_t rank = n_valid_pval; rank > 0; --rank) {
-            size_t pos = rank - 1;
-            double adjusted = pval_order[pos].val * ((double)n_valid_pval / (double)rank);
-            if (adjusted < running_min) {
-                running_min = adjusted;
+        for (int iter = 0; iter < FINAL_GLM_ITERS; ++iter) {
+            double i00 = 0.0, i01 = 0.0, i11 = 0.0;
+            double rhs0 = 0.0, rhs1 = 0.0;
+            for (size_t j = 0; j < M; ++j) {
+                double x1_j = x1[j];
+                double eta = b0 + b1 * x1_j;
+                if (eta > 20.0) {
+                    eta = 20.0;
+                } else if (eta < -20.0) {
+                    eta = -20.0;
+                }
+                double mu = sf[j] * exp(eta);
+                double eta_c = eta;
+                if (mu < MIN_MU) {
+                    mu = MIN_MU;
+                    eta_c = ln_half - log_sf[j];
+                }
+                double w = mu / (1.0 + alpha * mu);
+                double z = eta_c + ((double)row[j] - mu) / mu;
+                double wz = w * z;
+                i00 += w;
+                i01 += w * x1_j;
+                i11 += w * x1_j * x1_j;
+                rhs0 += wz;
+                rhs1 += wz * x1_j;
             }
-            padj[pval_order[pos].idx] = (running_min > 1.0) ? 1.0 : running_min;
+            i00 += 1e-6;
+            i11 += 1e-6;
+            double det = i00 * i11 - i01 * i01;
+            b0 = (i11 * rhs0 - i01 * rhs1) / det;
+            b1 = (i00 * rhs1 - i01 * rhs0) / det;
+        }
+
+        double i00 = 0.0, i01 = 0.0, i11 = 0.0;
+        for (size_t j = 0; j < M; ++j) {
+            double x1_j = x1[j];
+            double eta = b0 + b1 * x1_j;
+            if (eta > 20.0) {
+                eta = 20.0;
+            } else if (eta < -20.0) {
+                eta = -20.0;
+            }
+            double mu = sf[j] * exp(eta);
+            if (mu < MIN_MU) {
+                mu = MIN_MU;
+            }
+            double w = mu / (1.0 + alpha * mu);
+            i00 += w;
+            i01 += w * x1_j;
+            i11 += w * x1_j * x1_j;
+        }
+        i00 += 1e-6;
+        i11 += 1e-6;
+        double det = i00 * i11 - i01 * i01;
+        double se_b1 = sqrt(i00 / det);
+
+        double g_lfc = b1 * INV_LN2;
+        double g_se = se_b1 * INV_LN2;
+        double z = g_lfc / g_se;
+        double p = erfc(fabs(z) * INV_SQRT2);
+        if (p < 0.0) {
+            p = 0.0;
+        } else if (p > 1.0) {
+            p = 1.0;
+        }
+
+        lfc[g] = g_lfc;
+        lfc_se[g] = g_se;
+        stat[g] = z;
+        pval[g] = p;
+        pval_order[g].idx = g;
+        pval_order[g].val = p;
+    }
+
+    qsort(pval_order, G, sizeof(IndexedDouble), cmp_indexed_pval_asc);
+
+    double running_min = 1.0;
+    size_t n_sig = 0, n_up = 0, n_down = 0;
+    for (size_t rank = G; rank > 0; --rank) {
+        size_t g = pval_order[rank - 1].idx;
+        double adjusted = pval[g] * ((double)G / (double)rank);
+        if (adjusted < running_min) {
+            running_min = adjusted;
+        }
+        padj[g] = running_min;
+        if (running_min < 0.05) {
+            n_sig++;
+            if (lfc[g] >= 1.0) {
+                n_up++;
+            } else if (lfc[g] <= -1.0) {
+                n_down++;
+            }
         }
     }
 
@@ -638,39 +536,27 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Error: cannot open output file %s\n", argv[2]);
             return 8;
         }
-        double *row_out = (double *)malloc(6 * sizeof(double));
-        if (!row_out) {
+        double *out_buf = (double *)malloc(G * 6 * sizeof(double));
+        if (!out_buf) {
             fclose(ofp);
             return 9;
         }
         for (size_t g = 0; g < G; ++g) {
-            row_out[0] = base_mean[g];
-            row_out[1] = lfc[g];
-            row_out[2] = lfc_se[g];
-            row_out[3] = stat[g];
-            row_out[4] = pval[g];
-            row_out[5] = padj[g];
-            if (fwrite(row_out, sizeof(double), 6, ofp) != 6) {
-                fprintf(stderr, "Error: write failed\n");
-                free(row_out);
-                fclose(ofp);
-                return 10;
-            }
+            out_buf[6 * g + 0] = base_mean[g];
+            out_buf[6 * g + 1] = lfc[g];
+            out_buf[6 * g + 2] = lfc_se[g];
+            out_buf[6 * g + 3] = stat[g];
+            out_buf[6 * g + 4] = pval[g];
+            out_buf[6 * g + 5] = padj[g];
         }
-        free(row_out);
+        if (fwrite(out_buf, sizeof(double), G * 6, ofp) != G * 6) {
+            fprintf(stderr, "Error: write failed\n");
+            free(out_buf);
+            fclose(ofp);
+            return 10;
+        }
+        free(out_buf);
         fclose(ofp);
-    }
-
-    size_t n_sig = 0, n_up = 0, n_down = 0;
-    for (size_t g = 0; g < G; ++g) {
-        if (isfinite(padj[g]) && padj[g] < 0.05) {
-            n_sig++;
-            if (lfc[g] > 1.0) {
-                n_up++;
-            } else if (lfc[g] < -1.0) {
-                n_down++;
-            }
-        }
     }
 
     printf("N_GENES=%zu\n", G);
@@ -685,35 +571,34 @@ int main(int argc, char **argv) {
     printf("N_UP_LFC1=%zu\n", n_up);
     printf("N_DOWN_LFC1=%zu\n", n_down);
 
-    if (n_valid_top > 0) {
-        qsort(top_order, n_valid_top, sizeof(IndexedDouble), cmp_indexed_absstat_desc);
-        size_t n_top = n_valid_top < 5 ? n_valid_top : 5;
-        for (size_t i = 0; i < n_top; ++i) {
-            size_t idx = top_order[i].idx;
-            printf("TOP%zu_IDX=%zu\n", i, idx);
-            printf("TOP%zu_LFC=%.9f\n", i, lfc[idx]);
-            printf("TOP%zu_STAT=%.9f\n", i, stat[idx]);
-            printf("TOP%zu_PADJ=%.6e\n", i, padj[idx]);
-        }
+    /* Reuse pval_order[0..min(5, G)-1] directly — zero extra qsort. */
+    size_t n_top = G < 5 ? G : 5;
+    for (size_t i = 0; i < n_top; ++i) {
+        size_t idx = pval_order[i].idx;
+        printf("TOP%zu_IDX=%zu\n", i, idx);
+        printf("TOP%zu_LFC=%.9f\n", i, lfc[idx]);
+        printf("TOP%zu_STAT=%.9f\n", i, stat[idx]);
+        printf("TOP%zu_PADJ=%.6e\n", i, padj[idx]);
     }
 
-    free(top_order);
     free(pval_order);
-    free(abs_resids);
-    free(resids);
     free(padj);
     free(pval);
     free(stat);
     free(lfc_se);
     free(lfc);
-    free(disp_final);
-    free(disp_fit);
-    free(disp_mle);
-    free(mu_buf);
+    free(u_mle);
+    free(alpha_arr);
+    free(m1);
+    free(m0);
     free(base_mean);
-    free(ratios);
-    free(valid_sf);
-    free(log_gmean);
+    free(sort_buf);
+    free(idx_buf);
+    free(geo_log);
+    free(log_mu_tmp);
+    free(mu_tmp);
+    free(x1);
+    free(log_sf);
     free(sf);
     free(counts);
     free(x_mat);

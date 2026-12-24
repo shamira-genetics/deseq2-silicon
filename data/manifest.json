@@ -1,7 +1,7 @@
 {
   "sources": [
-    "GSE233370 (Sultana et al. 2024, MPMI): Soybean RILs 072 & 137 under SCN Race 3 vs Control (12 libraries)",
-    "GSE232828 (Ozdemir, Sultana et al. 2025): Tomato root-knot nematode (M. incognita) gall vs whole root (12 libraries)"
+    "GSE233370 (Sultana, M. S., et al. 2024, Molecular Plant-Microbe Interactions, PMID 39392447): Differential Transcriptome Reprogramming Induced by the Soybean Cyst Nematode Type 0 and Type 1.2.5.7 During Resistant and Susceptible Interactions — Soybean RILs 072 & 137 pooled under SCN Race 3 vs Control (12 libraries, filtered to total_count >= 10)",
+    "GSE232828 (Ozdemir, S., Piya, S., Lopes-Caitar, V. S., Coffey, N., Rice, J. H., & Hewezi, T. 2024, Horticulture Research, 11, uhae206, PMC11403207): Local and systemic transcriptome and spliceome reprogramming induced by the root-knot nematode Meloidogyne incognita in tomato — pooled infection timepoints gall vs control root (12 libraries, filtered to total_count >= 10)"
   ],
   "pydeseq2_version": "0.7.0",
   "files": [

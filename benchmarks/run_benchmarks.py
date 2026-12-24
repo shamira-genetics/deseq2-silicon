@@ -43,7 +43,7 @@ WORKLOADS = [
     {
         "id": "gse233370_soybean_scn",
         "label": "Soybean SCN (GSE233370)",
-        "citation": "Sultana et al. 2024, MPMI",
+        "citation": "Sultana et al. 2024, MPMI (PMID 39392447)",
         "bin": DATA_DIR / "gse233370_soybean_scn.bin",
         "genes": DATA_DIR / "gse233370_genes.txt",
         "ref_npz": DATA_DIR / "gse233370_soybean_scn_pydeseq2_ref.npz",
@@ -51,7 +51,7 @@ WORKLOADS = [
     {
         "id": "gse232828_tomato_rkn",
         "label": "Tomato RKN (GSE232828)",
-        "citation": "Ozdemir, Sultana et al. 2025",
+        "citation": "Ozdemir et al. 2024, Horticulture Research 11:uhae206 (PMC11403207)",
         "bin": DATA_DIR / "gse232828_tomato_rkn.bin",
         "genes": DATA_DIR / "gse232828_genes.txt",
         "ref_npz": DATA_DIR / "gse232828_tomato_rkn_pydeseq2_ref.npz",
@@ -177,7 +177,9 @@ def evaluate_binary_accuracy(
     ref = np.load(ref_npz)
     ref_sf = np.asarray(ref["size_factors"], dtype=np.float64)
     ref_lfc = np.asarray(ref["log2FoldChange"], dtype=np.float64)
+    ref_lfcse = np.asarray(ref["lfcSE"], dtype=np.float64)
     ref_stat = np.asarray(ref["stat"], dtype=np.float64)
+    ref_pval = np.asarray(ref["pvalue"], dtype=np.float64)
     ref_padj = np.asarray(ref["padj"], dtype=np.float64)
     ref_trend = np.asarray(ref["trend_coeffs"], dtype=np.float64)
     ref_prior = float(np.asarray(ref["prior_disp_var"]).ravel()[0])
@@ -205,13 +207,17 @@ def evaluate_binary_accuracy(
     lfc = mat[:, 1]
     lfc_se = mat[:, 2]
     stat = mat[:, 3]
+    pval = mat[:, 4]
     padj = mat[:, 5]
 
     sf = np.array([float(kv[f"SIZE_FACTOR_{j}"]) for j in range(ref_sf.shape[0])], dtype=np.float64)
     sf_max_abs_diff = float(np.max(np.abs(sf - ref_sf)))
 
     lfc_mask = np.isfinite(lfc) & np.isfinite(ref_lfc)
+    lfcse_mask = np.isfinite(lfc_se) & np.isfinite(ref_lfcse)
     stat_mask = np.isfinite(stat) & np.isfinite(ref_stat)
+    pval_mask = np.isfinite(pval) & np.isfinite(ref_pval)
+    padj_mask = np.isfinite(padj) & np.isfinite(ref_padj)
 
     sig_impl = np.isfinite(padj) & (padj < 0.05)
     sig_ref = np.isfinite(ref_padj) & (ref_padj < 0.05)
@@ -250,8 +256,13 @@ def evaluate_binary_accuracy(
         "ref_prior_var": ref_prior,
         "lfc_pearson_r": pearson_r(lfc, ref_lfc),
         "lfc_median_abs_diff": float(np.median(np.abs(lfc[lfc_mask] - ref_lfc[lfc_mask]))),
+        "lfc_max_abs_diff": float(np.max(np.abs(lfc[lfc_mask] - ref_lfc[lfc_mask]))),
+        "lfcse_max_abs_diff": float(np.max(np.abs(lfc_se[lfcse_mask] - ref_lfcse[lfcse_mask]))),
         "stat_pearson_r": pearson_r(stat, ref_stat),
         "stat_median_abs_diff": float(np.median(np.abs(stat[stat_mask] - ref_stat[stat_mask]))),
+        "stat_max_abs_diff": float(np.max(np.abs(stat[stat_mask] - ref_stat[stat_mask]))),
+        "pvalue_max_abs_diff": float(np.max(np.abs(pval[pval_mask] - ref_pval[pval_mask]))),
+        "padj_max_abs_diff": float(np.max(np.abs(padj[padj_mask] - ref_padj[padj_mask]))),
         "n_sig_padj05": n_impl,
         "ref_n_sig_padj05": n_ref,
         "deg_overlap": inter,

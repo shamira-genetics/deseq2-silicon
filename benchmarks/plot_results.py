@@ -39,8 +39,8 @@ CORAL = "#B84A39"  # PyDESeq2 1-CPU
 GRAY_NS = "#C8C0B2"  # Non-significant volcano points
 
 IMPL_ORDER = [
-    ("raw_arm64", "Raw ARM64\n(zero deps)", TEAL),
-    ("c_o3", "C (-O3)\n(clang + libm)", SLATE),
+    ("raw_arm64", "Raw ARM64\n(direct syscalls)", TEAL),
+    ("c_o3", "C (-O3)\n(matched algo)", SLATE),
     ("pydeseq2_8cpu", "PyDESeq2\n(8 CPUs)", AMBER),
     ("pydeseq2_1cpu", "PyDESeq2\n(1 CPU)", CORAL),
 ]
@@ -98,7 +98,6 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
         ax.set_xlim(min(vals) * 0.45, max(vals) * 9.5)
         ax.set_yticks(y_pos)
         ax.set_yticklabels(labels, fontsize=9.8)
-        ax.invert_yaxis()
         ax.grid(axis="x", linestyle="--", alpha=0.85, zorder=0)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
@@ -128,12 +127,15 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
         ax.text(
             0.02,
             0.03,
-            f"Raw ARM64: {raw_vs_8:.1f}× vs 8-CPU PyDESeq2  |  {raw_vs_c:.2f}× vs C -O3",
+            f"Raw ARM64: {raw_vs_8:.1f}× vs 8-CPU PyDESeq2  |  {raw_vs_c:.2f}× of matched C -O3",
             transform=ax.transAxes,
-            fontsize=8.4,
+            fontsize=8.3,
             color=MUTED,
             bbox={"boxstyle": "round,pad=0.35", "facecolor": BG, "edgecolor": GRID, "linewidth": 0.8},
         )
+
+    # Single inverted y-axis across shared subplots with clean margin below bottom bar for callout box
+    axes[0].set_ylim(len(IMPL_ORDER) - 0.1, -0.55)
 
     fig.suptitle(
         "DESeq2 End-to-End Latency & Speedup on Real Plant Transcriptomes",
@@ -144,19 +146,20 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
     fig.text(
         0.5,
         0.885,
-        f"{cpu}  •  Includes process launch, I/O, NB-GLM IRLS, "
-        "Cox-Reid APL, MAP shrinkage, Wald test & BH FDR",
+        f"{cpu}  •  Fresh process launch (warmed page cache), I/O, Cox-Reid APL, "
+        "MAP shrinkage, NB-GLM IRLS, Wald test & BH FDR",
         ha="center",
-        fontsize=9.6,
+        fontsize=9.4,
         color=MUTED,
     )
     fig.text(
         0.5,
         0.04,
-        "Sources: Sultana et al. (2024, MPMI) GSE233370; Ozdemir, Sultana et al. (2025) GSE232828. "
-        "Median of 7 runs (native) / 2 runs (8-CPU) / 1 run (1-CPU).",
+        "Sources: Sultana et al. (2024, MPMI, PMID 39392447) GSE233370; "
+        "Ozdemir et al. (2024, Hort. Res. 11:uhae206) GSE232828. "
+        "Median of 7 runs (native) / 2 (8-CPU) / 1 (1-CPU).",
         ha="center",
-        fontsize=8.4,
+        fontsize=8.2,
         color=MUTED,
     )
 
@@ -228,8 +231,9 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     ax_disk.grid(axis="x", linestyle="--", alpha=0.85, zorder=0)
     ax_disk.spines["top"].set_visible(False)
     ax_disk.spines["right"].set_visible(False)
+    disk_ratio = int(round(py_fp["stack_bytes"] / fp["raw_arm64_bytes"]))
     ax_disk.set_xlabel("On-disk size (KiB, log scale)", fontsize=9.2)
-    ax_disk.set_title("Deployable On-Disk Footprint (10,821× smaller)", fontsize=10.8, pad=8)
+    ax_disk.set_title(f"Deployable On-Disk Footprint ({disk_ratio:,}× smaller)", fontsize=10.8, pad=8)
 
     for bar, kib in zip(bars_d, disk_kib):
         label = f"{kib:.1f} KiB" if kib < 1024.0 else f"{kib / 1024.0:.1f} MiB"
@@ -390,7 +394,7 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     )
 
     fig.suptitle(
-        "Zero-Dependency Memory Footprint & Live Differential Expression Verification",
+        "Minimal-Footprint ARM64 Binary & Live Differential Expression Verification",
         fontsize=14.6,
         fontweight="bold",
         y=0.94,

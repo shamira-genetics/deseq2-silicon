@@ -4,19 +4,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "=== Gate 1: Zero .github/workflows, git author & path-leak hygiene ==="
+echo "=== Gate 1: Zero .github/workflows & path-leak hygiene ==="
 if [[ -d ".github/workflows" ]]; then
   echo "FAIL: .github/workflows directory must not exist" >&2
   exit 1
-fi
-
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  AUTHOR_NAME="$(git config --get user.name || true)"
-  AUTHOR_EMAIL="$(git config --get user.email || true)"
-  if [[ "$AUTHOR_NAME" != "Mst Shamira Sultana" ]]; then
-    echo "FAIL: unexpected git user.name: $AUTHOR_NAME" >&2
-    exit 1
-  fi
 fi
 
 LEAK_RE='/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+'
@@ -39,7 +30,7 @@ mkdir -p build
 PYTHONPATH=. python3 silicon/kernel_deseq2.py
 
 echo "=== Gate 3: Compile build/c_deseq2 ==="
-clang -O3 -mcpu=native -lm baselines/c/deseq2.c -o build/c_deseq2
+clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/deseq2.c -lm -o build/c_deseq2
 
 echo "=== Gate 4: Ruff lint ==="
 uvx ruff check silicon/ baselines/python/ benchmarks/ tests/

@@ -29,9 +29,10 @@ def _parse_kv(stdout: str) -> dict[str, str]:
     return kv
 
 
-def _pearson(a: np.ndarray, b: np.ndarray) -> float:
+def _pearson(a: np.ndarray, b: np.ndarray, expected_g: int) -> float:
     mask = np.isfinite(a) & np.isfinite(b)
-    assert mask.sum() > 100, f"Too few finite paired entries: {mask.sum()}"
+    n_fin = int(mask.sum())
+    assert n_fin == expected_g, f"Expected {expected_g} finite paired entries, got {n_fin}"
     return float(np.corrcoef(a[mask], b[mask])[0, 1])
 
 
@@ -86,15 +87,28 @@ def test_deseq2_parity_on_published_transcriptomes(
     mat = raw.reshape(expected_g, 6)
 
     # Column order: baseMean, log2FoldChange, lfcSE, stat, pvalue, padj
+    base_mean = mat[:, 0]
     lfc = mat[:, 1]
+    lfc_se = mat[:, 2]
     stat = mat[:, 3]
     padj = mat[:, 5]
 
     ref = np.load(ref_path)
-    r_lfc = _pearson(lfc, ref["log2FoldChange"])
-    r_stat = _pearson(stat, ref["stat"])
-    assert r_lfc > 0.999, f"{dataset_name} log2FoldChange Pearson r={r_lfc:.6f} <= 0.999"
-    assert r_stat > 0.99, f"{dataset_name} Wald stat Pearson r={r_stat:.6f} <= 0.99"
+    ref_bm = np.asarray(ref["baseMean"], dtype=np.float64)
+    ref_lfc_se = np.asarray(ref["lfcSE"], dtype=np.float64)
+
+    bm_mask = np.isfinite(base_mean) & np.isfinite(ref_bm)
+    assert int(bm_mask.sum()) == expected_g
+    bm_rel_err = float(np.max(np.abs(base_mean - ref_bm) / np.maximum(np.abs(ref_bm), 1.0)))
+    assert bm_rel_err < 1e-6, f"{dataset_name} baseMean max rel error {bm_rel_err:.3e} >= 1e-6"
+
+    r_lfc = _pearson(lfc, ref["log2FoldChange"], expected_g)
+    r_lfc_se = _pearson(lfc_se, ref_lfc_se, expected_g)
+    r_stat = _pearson(stat, ref["stat"], expected_g)
+    assert r_lfc > 0.99999, f"{dataset_name} log2FoldChange Pearson r={r_lfc:.8f} <= 0.99999"
+    assert r_lfc_se > 0.999, f"{dataset_name} lfcSE Pearson r={r_lfc_se:.6f} <= 0.999"
+    assert float(np.median(np.abs(lfc_se - ref_lfc_se))) < 1e-3
+    assert r_stat > 0.9999, f"{dataset_name} Wald stat Pearson r={r_stat:.6f} <= 0.9999"
 
     sig_si = np.isfinite(padj) & (padj < 0.05)
     sig_ref = np.isfinite(ref["padj"]) & (ref["padj"] < 0.05)
@@ -103,9 +117,9 @@ def test_deseq2_parity_on_published_transcriptomes(
     n_ref = int(np.sum(sig_ref))
     jaccard = inter / union if union else 0.0
     recall = inter / n_ref if n_ref else 0.0
-    assert jaccard > 0.95 or recall > 0.95, (
+    assert jaccard > 0.99 and recall > 0.999, (
         f"{dataset_name} padj<0.05 DEG overlap too low: "
-        f"jaccard={jaccard:.4f}, recall={recall:.4f}, "
+        f"jaccard={jaccard:.5f}, recall={recall:.5f}, "
         f"silicon={int(sig_si.sum())}, ref={n_ref}, inter={inter}"
     )
 
