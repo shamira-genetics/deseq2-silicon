@@ -1,4 +1,4 @@
-"""Generate publication-grade benchmark and scientific volcano charts."""
+"""Generate benchmark and scientific volcano charts."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ SILICON_BIN = ROOT / "build" / "silicon_deseq2"
 SOYBEAN_BIN = ROOT / "data" / "gse233370_soybean_scn.bin"
 SOYBEAN_GENES = ROOT / "data" / "gse233370_genes.txt"
 
-# Warm parchment publication palette
+# Warm parchment palette
 BG = "#FAF6EE"
 PANEL_BG = "#FDFBF6"
 GRID = "#E3DAC8"

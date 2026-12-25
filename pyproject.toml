@@ -19,6 +19,12 @@ bench = [
     "pytest>=8.3",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "numpy>=2.0",
+]
+
 [tool.ruff]
 line-length = 110
 target-version = "py311"
@@ -28,3 +34,4 @@ select = ["E", "F", "I", "W"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
