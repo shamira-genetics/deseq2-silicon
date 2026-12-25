@@ -222,7 +222,7 @@ deseq2-silicon/
 │   └── python/bench_pydeseq2.py  # PyDESeq2 0.7.0 oracle runner (1-CPU & 8-CPU)
 ├── benchmarks/
 │   ├── run_benchmarks.py     # Multi-run wall-clock, peak RSS & numerical accuracy harness
-│   ├── plot_results.py       # Publication-grade speedup, footprint & volcano plot generator
+│   ├── plot_results.py       # Speedup, footprint & volcano plot generator
 │   └── results_apple_m5.json # Verified Apple M5 benchmark & accuracy telemetry
 ├── data/
 │   ├── gse233370_soybean_scn.bin  # Real GSE233370 count matrix (44,414 x 12, C2SDEQ01)
@@ -231,6 +231,7 @@ deseq2-silicon/
 │   ├── gse232828_genes.txt        # Solanum lycopersicum gene identifiers
 │   └── manifest.json              # SHA-256 integrity receipts & dataset metadata
 ├── tests/
+│   ├── conftest.py                # Emits build/silicon_deseq2 if missing
 │   ├── test_arm64_encoder.py      # Opcode bit-pattern verification
 │   ├── test_deseq2_parity.py      # Full statistical parity tests vs PyDESeq2 oracles
 │   └── test_binary_hygiene.py     # Zero-import, opcode/syscall, signature, size & path-hygiene tests
