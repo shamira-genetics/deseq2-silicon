@@ -1,15 +1,8 @@
-"""Standalone raw ARM64 machine-code DESeq2 differential expression engine.
+"""Emit a signed macOS ARM64 executable for a two-group DESeq2 approximation.
 
-Emits a self-contained signed macOS ARM64 Mach-O executable directly from raw 32-bit
-AArch64 instruction words (zero clang, zero as, zero ld, zero codesign, zero libc,
-zero libm; direct XNU svc #0x80 syscalls) implementing the complete Love, Huber &
-Anders (2014) Negative Binomial DESeq2 pipeline:
-  1. Median-of-ratios size factors
-  2. BaseMean, group means, and Cox-Reid APL gene-wise dispersion MLE
-  3. Gamma-family IRLS parametric dispersion trend + Empirical Bayes prior variance
-  4. Empirical Bayes MAP dispersion shrinkage with 2-MAD outlier preservation
-  5. 10-step Negative Binomial GLM IRLS, Wald test (erfc), and Benjamini-Hochberg FDR
-  6. Optional G x 6 float64 binary result dump + crisp stdout summary
+The emitter uses the Python standard library. The executable uses direct XNU
+system calls and fixed iteration budgets. Comparisons cover the two archived
+matrices and PyDESeq2 reference arrays described in data/manifest.json.
 """
 
 from __future__ import annotations
@@ -663,7 +656,7 @@ def _emit_eval_cr_apl(asm: Arm64Asm) -> None:
 def _emit_golden_section(asm: Arm64Asm) -> None:
     """_golden_section() -> d0 = u_best maximizing _eval_cr_apl over [u_lo, u_hi].
 
-    Runs 28 iterations (~2.9e-5 precision in u = ln(alpha)).
+    Runs 28 iterations in u = ln(alpha) without a convergence test.
     Uses x0-x10, d0-d7, d16-d30. Preserves x11-x28, d8-d15.
     """
     asm.label("_golden_section")
@@ -881,6 +874,8 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.b_cond("cc", "_lseek_ok")
     emit_exit(asm, 2)
     asm.label("_lseek_ok")
+    asm.cmp_imm(0, 32)  # Require the entire header before mapping and loading it.
+    asm.b_cond("lt", "_bad_hdr")
     asm.mov(22, 0)  # file_size
 
     # mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0)
@@ -919,18 +914,31 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.ldr(20, 24, 16)  # x20 = M
     asm.ldr(23, 24, 24)  # x23 = P
     asm.cbz(19, "_bad_hdr")
-    asm.cbz(20, "_bad_hdr")
+    asm.cmp_imm(20, 3)  # Positive residual degrees of freedom for P = 2.
+    asm.b_cond("lo", "_bad_hdr")
     asm.cmp_imm(23, 2)
-    asm.b_cond("ge", "_hdr_ok")
+    asm.b_cond("ne", "_bad_hdr")
+
+    # With G and M below 2^55, 96*G + 40*M + padding fits a signed 64-bit size.
+    asm.orr_reg(0, 19, 20)
+    asm.lsr_imm(0, 0, 55)
+    asm.cbnz(0, "_bad_hdr")
+    # Require payload = M * (16 + 4*G) without multiplying unverified dimensions.
+    asm.sub_imm(0, 22, 32)
+    asm.movz(1, 16)
+    asm.add(1, 1, 19, shift_lsl=2)
+    asm.udiv(2, 0, 1)
+    asm.cmp(2, 20)
+    asm.b_cond("ne", "_bad_hdr")
+    asm.msub(2, 2, 1, 0)  # remainder
+    asm.cbz(2, "_hdr_ok")
     asm.label("_bad_hdr")
     emit_exit(asm, 5)
     asm.label("_hdr_ok")
 
     # Compute X_ptr (x21) and K_ptr (x22)
     asm.add_imm(21, 24, 32)  # X_ptr = in_ptr + 32
-    asm.mul(0, 20, 23)  # M * P
-    asm.lsl_imm(0, 0, 3)  # M * P * 8
-    asm.add(22, 21, 0)  # K_ptr
+    asm.add(22, 21, 20, shift_lsl=4)  # K_ptr = X_ptr + 16*M
 
     # Allocate single anonymous workspace via SYS_mmap:
     # size = 256 + 5 * m_pad + G * 96, where m_pad = ((M*8 + 15) & ~15)
@@ -974,13 +982,17 @@ def build_deseq2_asm() -> Arm64Asm:
         asm.str(8, 28, off)
         asm.add(8, 8, 9)
 
-    # Extract x1[j] = X[j * P + 1], count n0 (x1 == 0) and n1 (x1 != 0)
+    # Validate each design row [1, 0] or [1, 1] while counting group sizes.
+    asm.ldr_d_lit(1, "c_one")
     asm.ldr(6, 28, OFF_X1)
     asm.movz(7, 0)  # j
     asm.movz(8, 0)  # n0
     asm.movz(9, 0)  # n1
     asm.label("_x1_loop")
     asm.mul(10, 7, 23)  # j * P
+    asm.ldr_d_reg_lsl3(0, 21, 10)
+    asm.fcmp_d(0, 1)
+    asm.b_cond("ne", "_bad_hdr")
     asm.add_imm(10, 10, 1)  # j * P + 1
     asm.ldr_d_reg_lsl3(0, 21, 10)
     asm.str_d_reg_lsl3(0, 6, 7)
@@ -989,14 +1001,17 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.add_imm(8, 8, 1)
     asm.b("_x1_next")
     asm.label("_x1_is_1")
+    asm.fcmp_d(0, 1)
+    asm.b_cond("ne", "_bad_hdr")
     asm.add_imm(9, 9, 1)
     asm.label("_x1_next")
     asm.add_imm(7, 7, 1)
     asm.cmp(7, 20)
     asm.b_cond("lt", "_x1_loop")
 
-    # Guard n0/n1 >= 1 for division safety and store reciprocals + dispersion search bounds
-    asm.ldr_d_lit(1, "c_one")
+    # Both groups must be represented for a full-rank design.
+    asm.cbz(8, "_bad_hdr")
+    asm.cbz(9, "_bad_hdr")
     asm.ucvtf_d_x(0, 20)  # float(M)
     asm.fdiv_d(2, 1, 0)
     asm.str_d(2, 28, OFF_INV_M)
@@ -1011,13 +1026,11 @@ def build_deseq2_asm() -> Arm64Asm:
 
     asm.ldr_d_lit(1, "c_one")
     asm.ucvtf_d_x(0, 8)
-    _fmax_d(asm, 0, 0, 1)
     asm.str_d(0, 28, OFF_N0_F64)
     asm.fdiv_d(2, 1, 0)
     asm.str_d(2, 28, OFF_INV_N0)
 
     asm.ucvtf_d_x(0, 9)
-    _fmax_d(asm, 0, 0, 1)
     asm.str_d(0, 28, OFF_N1_F64)
     asm.fdiv_d(2, 1, 0)
     asm.str_d(2, 28, OFF_INV_N1)
@@ -1316,7 +1329,7 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.fmul_d(8, 8, 0)  # d8 = s_lr = 1.4826 * mad_r
     asm.str_d(8, 28, OFF_S_LR)
 
-    # Exact trigamma((M - P) / 2)
+    # Approximate trigamma((M - P) / 2)
     asm.sub(3, 20, 23)  # M - P
     asm.cmp_imm(3, 1)
     asm.b_cond("ge", "_s3_df_ok")

@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "Please cite this software if you use it in your research."
+type: software
+title: "deseq2-silicon: Two-group negative binomial differential expression on Apple Silicon"
+authors:
+  - family-names: Sultana
+    given-names: Mst Shamira
+version: "0.1.0"
+license: MIT
+repository-code: "https://github.com/shamira-genetics/deseq2-silicon"

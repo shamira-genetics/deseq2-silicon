@@ -84,8 +84,8 @@ def main() -> int:
 
     sig_mask = np.isfinite(padj) & (padj < 0.05)
     n_sig = int(np.sum(sig_mask))
-    n_up = int(np.sum(sig_mask & (lfc > 1.0)))
-    n_down = int(np.sum(sig_mask & (lfc < -1.0)))
+    n_up = int(np.sum(sig_mask & (lfc >= 1.0)))
+    n_down = int(np.sum(sig_mask & (lfc <= -1.0)))
 
     print(f"N_GENES={g_count}")
     print(f"N_SAMPLES={m_count}")

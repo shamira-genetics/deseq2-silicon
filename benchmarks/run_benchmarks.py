@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -21,7 +22,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build"
 DATA_DIR = ROOT / "data"
-OUT_JSON = ROOT / "benchmarks" / "results_apple_m5.json"
+OUT_JSON = BUILD_DIR / "results_local.json"
 
 SILICON_BIN = BUILD_DIR / "silicon_deseq2"
 C_BIN = BUILD_DIR / "c_deseq2"
@@ -59,6 +60,27 @@ WORKLOADS = [
 ]
 
 MAX_RSS_RE = re.compile(r"(\d+)\s+maximum resident set size")
+
+
+def verify_inputs() -> dict[str, Any]:
+    manifest = json.loads((DATA_DIR / "manifest.json").read_text(encoding="utf-8"))
+    entries = {entry["name"]: entry for entry in manifest["files"]}
+    if len(entries) != len(manifest["files"]) or entries.keys() != {wl["id"] for wl in WORKLOADS}:
+        raise ValueError("Expected one manifest entry per benchmark workload")
+    for wl in WORKLOADS:
+        entry = entries[wl["id"]]
+        for key, field in (("bin", "file"), ("genes", "genes_file"), ("ref_npz", "ref_npz")):
+            path = wl[key]
+            if path != ROOT / entry[field]:
+                raise ValueError(f"Manifest path mismatch for {path}")
+            expected = entry["sha256" if field == "file" else field + "_sha256"]
+            raw = path.read_bytes()
+            if field == "file" and len(raw) != entry["size_bytes"]:
+                raise ValueError(f"Size mismatch for {path}: {len(raw)} != {entry['size_bytes']}")
+            if hashlib.sha256(raw).hexdigest() != expected:
+                raise ValueError(f"SHA-256 mismatch for {path}")
+            print(f"OK: {entry[field]} ({len(raw)} bytes, SHA-256 verified)")
+    return manifest
 
 
 def parse_kv(text: str) -> dict[str, str]:
@@ -152,7 +174,9 @@ def run_timed_cmd(cmd: list[str]) -> dict[str, Any]:
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
     m = MAX_RSS_RE.search(proc.stderr)
-    rss_bytes = int(m.group(1)) if m else 0
+    if not m:
+        raise RuntimeError("Missing maximum resident set size in /usr/bin/time -l output")
+    rss_bytes = int(m.group(1))
     return {
         "wall_ms": elapsed_ms,
         "rss_bytes": rss_bytes,
@@ -161,11 +185,23 @@ def run_timed_cmd(cmd: list[str]) -> dict[str, Any]:
     }
 
 
-def pearson_r(a: np.ndarray, b: np.ndarray) -> float:
-    mask = np.isfinite(a) & np.isfinite(b)
-    if np.sum(mask) < 2:
-        return float("nan")
-    return float(np.corrcoef(a[mask], b[mask])[0, 1])
+def validate_results(mat: np.ndarray, source: Path) -> None:
+    if mat.ndim != 2 or mat.shape[1] != 6:
+        raise ValueError(f"{source}: expected six result columns")
+    if not np.isfinite(mat).all():
+        raise ValueError(f"{source}: expected finite values for every filtered gene")
+    if (mat[:, 0] <= 0).any() or (mat[:, 2] <= 0).any():
+        raise ValueError(f"{source}: expected positive base means and standard errors")
+    if not np.allclose(mat[:, 3], mat[:, 1] / mat[:, 2], rtol=1e-12, atol=1e-14):
+        raise ValueError(f"{source}: Wald statistics disagree with fold changes and standard errors")
+    if ((mat[:, 4:] < 0) | (mat[:, 4:] > 1)).any():
+        raise ValueError(f"{source}: probability outside [0, 1]")
+    p = mat[:, 4]
+    order = np.argsort(p)
+    ranked = p[order] * p.size / np.arange(1, p.size + 1)
+    adjusted = np.minimum.accumulate(ranked[::-1])[::-1]
+    if not np.allclose(mat[order, 5], adjusted, rtol=1e-12, atol=0):
+        raise ValueError(f"{source}: adjusted probabilities disagree with Benjamini-Hochberg")
 
 
 def evaluate_binary_accuracy(
@@ -174,16 +210,18 @@ def evaluate_binary_accuracy(
     ref_npz: Path,
     genes_path: Path,
 ) -> dict[str, Any]:
-    ref = np.load(ref_npz)
-    ref_sf = np.asarray(ref["size_factors"], dtype=np.float64)
-    ref_lfc = np.asarray(ref["log2FoldChange"], dtype=np.float64)
-    ref_lfcse = np.asarray(ref["lfcSE"], dtype=np.float64)
-    ref_stat = np.asarray(ref["stat"], dtype=np.float64)
-    ref_pval = np.asarray(ref["pvalue"], dtype=np.float64)
-    ref_padj = np.asarray(ref["padj"], dtype=np.float64)
-    ref_trend = np.asarray(ref["trend_coeffs"], dtype=np.float64)
-    ref_prior = float(np.asarray(ref["prior_disp_var"]).ravel()[0])
+    columns = ("baseMean", "log2FoldChange", "lfcSE", "stat", "pvalue", "padj")
+    with np.load(ref_npz) as ref:
+        ref_sf = np.asarray(ref["size_factors"], dtype=np.float64)
+        oracle = np.column_stack([ref[key] for key in columns])
+        ref_trend = np.asarray(ref["trend_coeffs"], dtype=np.float64)
+        ref_prior = float(np.asarray(ref["prior_disp_var"]).ravel()[0])
+    validate_results(oracle, ref_npz)
+    _, ref_lfc, ref_lfcse, ref_stat, ref_pval, ref_padj = oracle.T
+    g_count = len(oracle)
     gene_names = genes_path.read_text(encoding="utf-8").splitlines()
+    if len(gene_names) != g_count or len(set(gene_names)) != g_count or not all(gene_names):
+        raise ValueError(f"{genes_path}: expected {g_count} distinct, nonempty gene identifiers")
 
     tmp_fd, tmp_name = tempfile.mkstemp(suffix=".bin", prefix="deseq2_acc_")
     os.close(tmp_fd)
@@ -195,15 +233,17 @@ def evaluate_binary_accuracy(
                 f"Accuracy run failed for {exe} on {bin_path} (rc={proc.returncode}):\n{proc.stderr}"
             )
         kv = parse_kv(proc.stdout)
+        if tmp_path.stat().st_size != oracle.nbytes:
+            raise ValueError(f"{exe}: expected exactly {oracle.nbytes} result bytes")
         mat = np.fromfile(tmp_path, dtype=np.float64)
-        g_count = ref_lfc.shape[0]
-        if mat.size != g_count * 6:
-            raise ValueError(f"Expected {g_count * 6} FP64 values from {exe}, got {mat.size}")
+        if int(kv["N_GENES"]) != g_count or int(kv["N_SAMPLES"]) != ref_sf.size:
+            raise ValueError(f"{exe}: reported dimensions disagree with {ref_npz}")
         mat = mat.reshape(g_count, 6)
     finally:
         if tmp_path.exists():
             tmp_path.unlink()
 
+    validate_results(mat, exe)
     lfc = mat[:, 1]
     lfc_se = mat[:, 2]
     stat = mat[:, 3]
@@ -213,66 +253,69 @@ def evaluate_binary_accuracy(
     sf = np.array([float(kv[f"SIZE_FACTOR_{j}"]) for j in range(ref_sf.shape[0])], dtype=np.float64)
     sf_max_abs_diff = float(np.max(np.abs(sf - ref_sf)))
 
-    lfc_mask = np.isfinite(lfc) & np.isfinite(ref_lfc)
-    lfcse_mask = np.isfinite(lfc_se) & np.isfinite(ref_lfcse)
-    stat_mask = np.isfinite(stat) & np.isfinite(ref_stat)
-    pval_mask = np.isfinite(pval) & np.isfinite(ref_pval)
-    padj_mask = np.isfinite(padj) & np.isfinite(ref_padj)
-
-    sig_impl = np.isfinite(padj) & (padj < 0.05)
-    sig_ref = np.isfinite(ref_padj) & (ref_padj < 0.05)
+    sig_impl = padj < 0.05
+    sig_ref = ref_padj < 0.05
     inter = int(np.sum(sig_impl & sig_ref))
     union = int(np.sum(sig_impl | sig_ref))
     n_impl = int(np.sum(sig_impl))
     n_ref = int(np.sum(sig_ref))
+    n_up = int(np.sum(sig_impl & (lfc >= 1.0)))
+    n_down = int(np.sum(sig_impl & (lfc <= -1.0)))
+    reported = tuple(int(kv[key]) for key in ("N_SIG_PADJ05", "N_UP_LFC1", "N_DOWN_LFC1"))
+    if reported != (n_impl, n_up, n_down):
+        raise ValueError(f"{exe}: stdout counts disagree with binary results")
 
     top5: list[dict[str, Any]] = []
-    valid_idx = np.flatnonzero(np.isfinite(stat))
-    if valid_idx.size > 0:
-        order = valid_idx[np.argsort(-np.abs(stat[valid_idx]))[:5]]
-        for idx in order:
-            i = int(idx)
-            top5.append(
-                {
-                    "idx": i,
-                    "gene": gene_names[i] if i < len(gene_names) else f"G{i}",
-                    "baseMean": float(mat[i, 0]),
-                    "log2FC": float(lfc[i]),
-                    "lfcSE": float(lfc_se[i]),
-                    "stat": float(stat[i]),
-                    "padj": float(padj[i]),
-                }
-            )
+    order = np.argsort(-np.abs(stat))[:5]
+    for idx in order:
+        i = int(idx)
+        top5.append(
+            {
+                "idx": i,
+                "gene": gene_names[i],
+                "baseMean": float(mat[i, 0]),
+                "log2FC": float(lfc[i]),
+                "lfcSE": float(lfc_se[i]),
+                "stat": float(stat[i]),
+                "padj": float(padj[i]),
+            }
+        )
 
     return {
         "n_genes": g_count,
         "n_samples": int(ref_sf.shape[0]),
         "sf_max_abs_diff": sf_max_abs_diff,
-        "trend_a0": float(kv.get("TREND_A0", "nan")),
-        "trend_a1": float(kv.get("TREND_A1", "nan")),
+        "trend_a0": float(kv["TREND_A0"]),
+        "trend_a1": float(kv["TREND_A1"]),
         "ref_trend_a0": float(ref_trend[0]),
         "ref_trend_a1": float(ref_trend[1]),
-        "prior_var": float(kv.get("PRIOR_VAR", "nan")),
+        "prior_var": float(kv["PRIOR_VAR"]),
         "ref_prior_var": ref_prior,
-        "lfc_pearson_r": pearson_r(lfc, ref_lfc),
-        "lfc_median_abs_diff": float(np.median(np.abs(lfc[lfc_mask] - ref_lfc[lfc_mask]))),
-        "lfc_max_abs_diff": float(np.max(np.abs(lfc[lfc_mask] - ref_lfc[lfc_mask]))),
-        "lfcse_max_abs_diff": float(np.max(np.abs(lfc_se[lfcse_mask] - ref_lfcse[lfcse_mask]))),
-        "stat_pearson_r": pearson_r(stat, ref_stat),
-        "stat_median_abs_diff": float(np.median(np.abs(stat[stat_mask] - ref_stat[stat_mask]))),
-        "stat_max_abs_diff": float(np.max(np.abs(stat[stat_mask] - ref_stat[stat_mask]))),
-        "pvalue_max_abs_diff": float(np.max(np.abs(pval[pval_mask] - ref_pval[pval_mask]))),
-        "padj_max_abs_diff": float(np.max(np.abs(padj[padj_mask] - ref_padj[padj_mask]))),
+        "lfc_pearson_r": float(np.corrcoef(lfc, ref_lfc)[0, 1]),
+        "lfc_median_abs_diff": float(np.median(np.abs(lfc - ref_lfc))),
+        "lfc_max_abs_diff": float(np.max(np.abs(lfc - ref_lfc))),
+        "lfcse_max_abs_diff": float(np.max(np.abs(lfc_se - ref_lfcse))),
+        "stat_pearson_r": float(np.corrcoef(stat, ref_stat)[0, 1]),
+        "stat_median_abs_diff": float(np.median(np.abs(stat - ref_stat))),
+        "stat_max_abs_diff": float(np.max(np.abs(stat - ref_stat))),
+        "pvalue_max_abs_diff": float(np.max(np.abs(pval - ref_pval))),
+        "padj_max_abs_diff": float(np.max(np.abs(padj - ref_padj))),
         "n_sig_padj05": n_impl,
         "ref_n_sig_padj05": n_ref,
         "deg_overlap": inter,
         "deg_union": union,
         "deg_jaccard_padj05": float(inter / union) if union > 0 else float("nan"),
         "deg_f1_padj05": float(2 * inter / (n_impl + n_ref)) if (n_impl + n_ref) > 0 else float("nan"),
-        "n_up_lfc1": int(np.sum(sig_impl & (lfc > 1.0))),
-        "n_down_lfc1": int(np.sum(sig_impl & (lfc < -1.0))),
+        "n_up_lfc1": n_up,
+        "n_down_lfc1": n_down,
         "top5": top5,
     }
+
+
+def validate_run_summary(kv: dict[str, str], expected: dict[str, int], source: str) -> None:
+    for key, value in expected.items():
+        if kv.get(key) != str(value):
+            raise ValueError(f"{source}: expected {key}={value}, got {kv.get(key)!r}")
 
 
 def summarize_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -281,6 +324,7 @@ def summarize_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "n_runs": len(runs),
         "runs_ms": [round(t, 3) for t in times],
+        "runs_rss_bytes": [r["rss_bytes"] for r in runs],
         "median_ms": round(float(statistics.median(times)), 3),
         "min_ms": round(float(min(times)), 3),
         "max_ms": round(float(max(times)), 3),
@@ -295,6 +339,7 @@ def main() -> int:
             print(f"Missing required artifact: {required}", file=sys.stderr)
             return 1
 
+    manifest = verify_inputs()
     pydeseq2_ver = "unknown"
     try:
         pydeseq2_ver = importlib.metadata.version("pydeseq2")
@@ -316,6 +361,7 @@ def main() -> int:
     py_footprint = measure_package_stack_bytes(PYDESEQ2_STACK_PKGS)
 
     results: dict[str, Any] = {
+        "reference_pydeseq2_version": manifest["pydeseq2_version"],
         "machine": {
             "cpu": sysctl_value("machdep.cpu.brand_string"),
             "ncpu": int(sysctl_value("hw.ncpu")) if sysctl_value("hw.ncpu").isdigit() else None,
@@ -347,9 +393,16 @@ def main() -> int:
         bin_path = wl["bin"]
         ref_npz = wl["ref_npz"]
         genes_path = wl["genes"]
-        ref = np.load(ref_npz)
-        n_genes = int(ref["log2FoldChange"].shape[0])
-        n_samples = int(ref["size_factors"].shape[0])
+        with np.load(ref_npz) as ref:
+            n_genes = int(ref["log2FoldChange"].shape[0])
+            n_samples = int(ref["size_factors"].shape[0])
+            sig = ref["padj"] < 0.05
+            lfc = ref["log2FoldChange"]
+            ref_counts = {
+                "N_SIG_PADJ05": int(sig.sum()),
+                "N_UP_LFC1": int((sig & (lfc >= 1.0)).sum()),
+                "N_DOWN_LFC1": int((sig & (lfc <= -1.0)).sum()),
+            }
 
         print(f"\n=== Benchmarking {wl['label']} ({n_genes:,} genes x {n_samples} libraries) ===")
         wl_entry: dict[str, Any] = {
@@ -362,22 +415,11 @@ def main() -> int:
             "speedups": {},
         }
 
+        # Keep accuracy runs after timing so they do not prewarm the binaries.
+        timed_runs = {}
         for impl_name, cmd_fn, n_runs in impl_specs:
-            # Warmup run for native binaries to avoid cold page-cache distortion.
-            if impl_name in ("raw_arm64", "c_o3"):
-                run_timed_cmd(cmd_fn(bin_path))
-            runs = [run_timed_cmd(cmd_fn(bin_path)) for _ in range(n_runs)]
-            summary = summarize_runs(runs)
-            wl_entry["implementations"][impl_name] = summary
-            print(
-                f"  {impl_name:14s}: median={summary['median_ms']:9.2f} ms  "
-                f"rss={summary['peak_rss_mib']:7.2f} MiB  runs={summary['runs_ms']}"
-            )
-
-        raw_ms = wl_entry["implementations"]["raw_arm64"]["median_ms"]
-        for other in ("c_o3", "pydeseq2_8cpu", "pydeseq2_1cpu"):
-            other_ms = wl_entry["implementations"][other]["median_ms"]
-            wl_entry["speedups"][f"raw_arm64_vs_{other}"] = round(other_ms / raw_ms, 2)
+            warmup = int(impl_name in ("raw_arm64", "c_o3"))
+            timed_runs[impl_name] = [run_timed_cmd(cmd_fn(bin_path)) for _ in range(n_runs + warmup)]
 
         print("  Evaluating accuracy vs PyDESeq2 reference...")
         for acc_name, exe in (("raw_arm64", SILICON_BIN), ("c_o3", C_BIN)):
@@ -390,10 +432,30 @@ def main() -> int:
                 f"sig={acc['n_sig_padj05']}/{acc['ref_n_sig_padj05']}"
             )
 
+        for impl_name, _, n_runs in impl_specs:
+            runs = timed_runs[impl_name]
+            acc = wl_entry["accuracy"].get(impl_name)
+            counts = ref_counts if acc is None else {key: acc[key.lower()] for key in ref_counts}
+            expected = {"N_GENES": n_genes, "N_SAMPLES": n_samples, **counts}
+            for i, run in enumerate(runs, 1):
+                validate_run_summary(run["kv"], expected, f"{wid} {impl_name} invocation {i}")
+            # Validate the native warmup too, but exclude it from the measurements.
+            summary = summarize_runs(runs[-n_runs:])
+            wl_entry["implementations"][impl_name] = summary
+            print(
+                f"  {impl_name:14s}: median={summary['median_ms']:9.2f} ms  "
+                f"rss={summary['peak_rss_mib']:7.2f} MiB  runs={summary['runs_ms']}"
+            )
+
+        raw_ms = wl_entry["implementations"]["raw_arm64"]["median_ms"]
+        for other in ("c_o3", "pydeseq2_8cpu", "pydeseq2_1cpu"):
+            other_ms = wl_entry["implementations"][other]["median_ms"]
+            wl_entry["speedups"][f"raw_arm64_vs_{other}"] = round(other_ms / raw_ms, 2)
+
         results["workloads"][wid] = wl_entry
 
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    OUT_JSON.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"\nWrote {OUT_JSON.relative_to(ROOT)}")
     return 0
 

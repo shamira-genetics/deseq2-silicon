@@ -18,6 +18,11 @@ import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
 import numpy as np
 
+if __package__:
+    from .run_benchmarks import validate_results, verify_inputs
+else:
+    from run_benchmarks import validate_results, verify_inputs
+
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS_JSON = ROOT / "benchmarks" / "results_apple_m5.json"
 ASSETS_DIR = ROOT / "assets"
@@ -101,7 +106,7 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
         ax.grid(axis="x", linestyle="--", alpha=0.85, zorder=0)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        ax.set_xlabel("End-to-end wall-clock latency (ms, log scale)", fontsize=10, labelpad=8)
+        ax.set_xlabel("Latency (ms, log scale) and speedup vs 1-CPU PyDESeq2", fontsize=10, labelpad=8)
         ax.set_title(subtitle, fontsize=11.5, fontweight="bold", pad=12, color=INK)
 
         base_1cpu = impls["pydeseq2_1cpu"]["median_ms"]
@@ -110,7 +115,7 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
             if key == "pydeseq2_1cpu":
                 txt = f"{format_ms(ms)}  (1.0×)"
             else:
-                txt = f"{format_ms(ms)}  ({speedup:.1f}× faster)"
+                txt = f"{format_ms(ms)}  ({speedup:.1f}×)"
             ax.text(
                 ms * 1.18,
                 bar.get_y() + bar.get_height() / 2.0,
@@ -127,7 +132,7 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
         ax.text(
             0.02,
             0.03,
-            f"Raw ARM64: {raw_vs_8:.1f}× vs 8-CPU PyDESeq2  |  {raw_vs_c:.2f}× of matched C -O3",
+            f"Raw ARM64: {raw_vs_8:.1f}× vs 8-CPU PyDESeq2  |  {raw_vs_c:.2f}× C throughput",
             transform=ax.transAxes,
             fontsize=8.3,
             color=MUTED,
@@ -146,7 +151,7 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
     fig.text(
         0.5,
         0.885,
-        f"{cpu}  •  Fresh process launch (warmed page cache), I/O, Cox-Reid APL, "
+        f"{cpu}  •  Fresh processes (native warmup only), I/O, Cox-Reid APL, "
         "MAP shrinkage, NB-GLM IRLS, Wald test & BH FDR",
         ha="center",
         fontsize=9.4,
@@ -174,13 +179,14 @@ def run_silicon_soybean_dump() -> np.ndarray:
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
     try:
-        proc = subprocess.run(
+        subprocess.run(
             [str(SILICON_BIN), str(SOYBEAN_BIN), str(tmp_path)],
             capture_output=True,
             text=True,
             check=True,
         )
-        _ = proc
+        if tmp_path.stat().st_size % (6 * np.dtype(np.float64).itemsize):
+            raise ValueError("Incomplete soybean result row")
         raw = np.fromfile(tmp_path, dtype=np.float64)
         return raw.reshape(-1, 6)
     finally:
@@ -197,6 +203,11 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
 
     mat = run_silicon_soybean_dump()
     gene_names = SOYBEAN_GENES.read_text(encoding="utf-8").splitlines()
+    if mat.shape != (soy_wl["n_genes"], 6):
+        raise ValueError("Expected a complete soybean results matrix")
+    validate_results(mat, SILICON_BIN)
+    if len(gene_names) != len(mat) or len(set(gene_names)) != len(mat) or not all(gene_names):
+        raise ValueError("Expected one distinct, nonempty identifier per soybean result")
     lfc = mat[:, 1]
     stat = mat[:, 3]
     padj = mat[:, 5]
@@ -213,7 +224,7 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     disk_labels = [
         "Raw ARM64\nbinary",
         "C (-O3)\nbinary",
-        "PyDESeq2\nruntime stack",
+        "PyDESeq2\n(8 packages)",
     ]
     disk_kib = [
         fp["raw_arm64_bytes"] / 1024.0,
@@ -231,12 +242,11 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     ax_disk.grid(axis="x", linestyle="--", alpha=0.85, zorder=0)
     ax_disk.spines["top"].set_visible(False)
     ax_disk.spines["right"].set_visible(False)
-    disk_ratio = int(round(py_fp["stack_bytes"] / fp["raw_arm64_bytes"]))
     ax_disk.set_xlabel("On-disk size (KiB, log scale)", fontsize=9.2)
-    ax_disk.set_title(f"Deployable On-Disk Footprint ({disk_ratio:,}× smaller)", fontsize=10.8, pad=8)
+    ax_disk.set_title("Binary and Selected Package Sizes", fontsize=10.8, pad=8)
 
     for bar, kib in zip(bars_d, disk_kib):
-        label = f"{kib:.1f} KiB" if kib < 1024.0 else f"{kib / 1024.0:.1f} MiB"
+        label = f"{kib:.2f} KiB" if kib < 1024.0 else f"{kib / 1024.0:.1f} MiB"
         ax_disk.text(
             kib * 1.25,
             bar.get_y() + bar.get_height() / 2.0,
@@ -267,7 +277,7 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     ax_rss.spines["top"].set_visible(False)
     ax_rss.spines["right"].set_visible(False)
     ax_rss.set_xlabel("Peak resident set size (MiB, /usr/bin/time -l)", fontsize=9.2)
-    ax_rss.set_title("Peak RAM — Soybean SCN (44,414 genes)", fontsize=11.0, pad=8)
+    ax_rss.set_title("Median Peak RSS (Soybean SCN)", fontsize=11.0, pad=8)
 
     for bar, mib in zip(bars_r, rss_mib):
         ax_rss.text(
@@ -282,23 +292,31 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
         )
 
     # Right: Real Soybean SCN GSE233370 Volcano Plot from build/silicon_deseq2
-    valid = np.isfinite(lfc) & np.isfinite(padj) & np.isfinite(stat)
-    lfc_v = lfc[valid]
-    padj_v = np.maximum(padj[valid], 1e-300)
-    neg_log10 = -np.log10(padj_v)
-    valid_indices = np.flatnonzero(valid)
+    neg_log10 = -np.log10(np.maximum(padj, 1e-300))
 
     # Clip extreme x for clean visual framing while keeping exact annotation text.
     x_clip = 12.5
-    lfc_plot = np.clip(lfc_v, -x_clip, x_clip)
+    lfc_plot = np.clip(lfc, -x_clip, x_clip)
 
-    sig = padj_v < 0.05
-    up = sig & (lfc_v > 1.0)
-    down = sig & (lfc_v < -1.0)
+    sig = padj < 0.05
+    up = sig & (lfc >= 1.0)
+    down = sig & (lfc <= -1.0)
+    if (sig.sum(), up.sum(), down.sum()) != (
+        soy_acc["n_sig_padj05"], soy_acc["n_up_lfc1"], soy_acc["n_down_lfc1"]
+    ):
+        raise ValueError("Live soybean counts differ from the archived Apple M5 results")
     mild = sig & ~(up | down)
     ns = ~sig
 
-    ax_volc.scatter(lfc_plot[ns], neg_log10[ns], s=5, color=GRAY_NS, alpha=0.45, rasterized=True, label="NS")
+    ax_volc.scatter(
+        lfc_plot[ns],
+        neg_log10[ns],
+        s=5,
+        color=GRAY_NS,
+        alpha=0.45,
+        rasterized=True,
+        label=f"padj ≥ 0.05 ({int(ns.sum()):,})",
+    )
     ax_volc.scatter(
         lfc_plot[mild],
         neg_log10[mild],
@@ -306,7 +324,7 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
         color=AMBER,
         alpha=0.40,
         rasterized=True,
-        label="padj < 0.05",
+        label=f"padj < 0.05, |log₂FC| < 1 ({int(mild.sum()):,})",
     )
     ax_volc.scatter(
         lfc_plot[down],
@@ -315,7 +333,7 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
         color=TEAL,
         alpha=0.65,
         rasterized=True,
-        label=f"Down ({int(np.sum(down)):,})",
+        label=f"Down, log₂FC ≤ −1 ({int(np.sum(down)):,})",
     )
     ax_volc.scatter(
         lfc_plot[up],
@@ -324,7 +342,7 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
         color=CORAL,
         alpha=0.65,
         rasterized=True,
-        label=f"Up ({int(np.sum(up)):,})",
+        label=f"Up, log₂FC ≥ 1 ({int(np.sum(up)):,})",
     )
 
     ax_volc.axvline(1.0, color=MUTED, linestyle="--", linewidth=0.9, alpha=0.75)
@@ -332,18 +350,17 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     ax_volc.axhline(-np.log10(0.05), color=MUTED, linestyle="--", linewidth=0.9, alpha=0.75)
 
     # Annotate top 5 genes by |stat| with generous non-overlapping label placements.
-    order = np.argsort(-np.abs(stat[valid_indices]))[:5]
+    order = np.argsort(-np.abs(stat))[:5]
     ymax = float(np.max(neg_log10[order]))
     label_slots = [
         (0.0, 0.90),
         (-1.2, 0.78),
         (7.2, 0.68),
         (-1.4, 0.56),
-        (7.4, 0.43),
+        (9.8, 0.415),
     ]
     for rank, pos in enumerate(order):
-        gene_idx = int(valid_indices[pos])
-        gname = gene_names[gene_idx] if gene_idx < len(gene_names) else f"G{gene_idx}"
+        gname = gene_names[pos]
         px = float(lfc_plot[pos])
         py = float(neg_log10[pos])
         tx, ty_frac = label_slots[rank]
@@ -377,8 +394,8 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
 
     stats_txt = (
         f"vs PyDESeq2 {data['machine']['pydeseq2_version']}\n"
-        f"LFC Pearson r = {soy_acc['lfc_pearson_r']:.5f}\n"
-        f"Stat Pearson r = {soy_acc['stat_pearson_r']:.5f}\n"
+        f"LFC Pearson r = {soy_acc['lfc_pearson_r']:.12f}\n"
+        f"Stat Pearson r = {soy_acc['stat_pearson_r']:.9f}\n"
         f"DEG Jaccard = {soy_acc['deg_jaccard_padj05']:.4f}\n"
         f"SF max |Δ| = {soy_acc['sf_max_abs_diff']:.1e}"
     )
@@ -394,7 +411,7 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     )
 
     fig.suptitle(
-        "Minimal-Footprint ARM64 Binary & Live Differential Expression Verification",
+        "ARM64 Footprint and Agreement with PyDESeq2",
         fontsize=14.6,
         fontweight="bold",
         y=0.94,
@@ -402,8 +419,8 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     fig.text(
         0.5,
         0.875,
-        f"Raw ARM64 Mach-O ({fp['raw_arm64_kib']:.1f} KiB) vs "
-        f"PyDESeq2 stack ({py_fp['stack_mib']:.1f} MiB)  •  "
+        f"Raw ARM64 Mach-O ({fp['raw_arm64_bytes'] / 1024:.2f} KiB) vs "
+        f"Selected Python packages ({py_fp['stack_mib']:.1f} MiB)  •  "
         "Direct output on GSE233370 (44,414 soybean genes × 12 libraries)",
         ha="center",
         fontsize=9.5,
@@ -412,7 +429,7 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
     fig.text(
         0.5,
         0.035,
-        "Threshold lines: |log₂FC| = 1 and BH padj = 0.05. X-axis clipped at ±12.5 for display. "
+        "Up and down require BH padj < 0.05. X-axis clipped at ±12.5 for display. "
         "Top genes annotated by |Wald stat|.",
         ha="center",
         fontsize=8.4,
@@ -427,18 +444,19 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
 
 def main() -> int:
     if not RESULTS_JSON.exists():
-        print(f"Missing {RESULTS_JSON}; run benchmarks/run_benchmarks.py first.", file=sys.stderr)
+        print(f"Missing archived Apple M5 results: {RESULTS_JSON}", file=sys.stderr)
         return 1
     if not SILICON_BIN.exists():
         print(f"Missing {SILICON_BIN}; build raw ARM64 binary first.", file=sys.stderr)
         return 1
 
+    verify_inputs()
     setup_rc()
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     data = json.loads(RESULTS_JSON.read_text(encoding="utf-8"))
 
-    p1 = make_speedup_chart(data)
     p2 = make_footprint_and_volcano_chart(data)
+    p1 = make_speedup_chart(data)
     print(f"Wrote {p1.relative_to(ROOT)}")
     print(f"Wrote {p2.relative_to(ROOT)}")
     return 0
