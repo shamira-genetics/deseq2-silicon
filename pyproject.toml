@@ -1,7 +1,7 @@
 [project]
 name = "deseq2-silicon"
 version = "0.1.0"
-description = "DESeq2 in Pure Raw ARM64 Machine Code: Negative Binomial GLM, Cox-Reid APL Dispersion, Empirical Bayes MAP Shrinkage, Wald Test & BH FDR directly on Apple Silicon"
+description = "Two-group DESeq2 approximation for Apple Silicon with a Python standard-library ARM64 emitter"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

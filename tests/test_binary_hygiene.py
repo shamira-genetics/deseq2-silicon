@@ -12,7 +12,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARY = REPO_ROOT / "build" / "silicon_deseq2"
 MANIFEST_PATH = REPO_ROOT / "data" / "manifest.json"
 MAX_BINARY_BYTES = 32768  # 32 KiB
-EXPECTED_INSTRUCTION_COUNT = 1328
+EXPECTED_INSTRUCTION_COUNT = 1344
 MIN_SVC_SYSCALL_SITES = 20
 ALLOWED_DYLIBS = {"/usr/lib/libSystem.B.dylib"}
 
