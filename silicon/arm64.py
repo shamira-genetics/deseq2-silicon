@@ -267,6 +267,20 @@ class Arm64Asm:
         w = 0xA8C00000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn) << 5) | _check_reg(rt1)
         self.emit(w)
 
+    def stp_d_pre(self, dt1: int, dt2: int, rn: int, simm_bytes: int) -> None:
+        """STP Dt1, Dt2, [Xn, #simm]! (push pair of FP64 registers)."""
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0x6D800000 | (imm7 << 15) | (_check_reg(dt2) << 10) | (_check_reg(rn) << 5) | _check_reg(dt1)
+        self.emit(w)
+
+    def ldp_d_post(self, dt1: int, dt2: int, rn: int, simm_bytes: int) -> None:
+        """LDP Dt1, Dt2, [Xn], #simm (pop pair of FP64 registers)."""
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0x6CC00000 | (imm7 << 15) | (_check_reg(dt2) << 10) | (_check_reg(rn) << 5) | _check_reg(dt1)
+        self.emit(w)
+
     def ldr_d(self, dt: int, rn: int, imm_bytes: int = 0) -> None:
         """LDR Dt, [Xn, #imm] (64-bit FP64 scalar load)."""
         assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
@@ -415,6 +429,14 @@ class Arm64Asm:
 
     def fneg_d(self, dd: int, dn: int) -> None:
         self.emit(0x1E614000 | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmax_d(self, dd: int, dn: int, dm: int) -> None:
+        """FMAX Dd, Dn, Dm (IEEE-754 FP64 scalar maximum)."""
+        self.emit(0x1E604800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmin_d(self, dd: int, dn: int, dm: int) -> None:
+        """FMIN Dd, Dn, Dm (IEEE-754 FP64 scalar minimum)."""
+        self.emit(0x1E605800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
 
     def fcmp_d(self, dn: int, dm: int) -> None:
         self.emit(0x1E602000 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5))

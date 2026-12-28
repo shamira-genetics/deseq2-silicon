@@ -1,10 +1,15 @@
-"""Hardware disassembly verification for the pure raw ARM64 machine-code encoder."""
+"""Portable bit-level and macOS hardware disassembly verification for the ARM64 encoder."""
 
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import re
+import struct
 import subprocess
+import sys
+
+import pytest
 
 from silicon.arm64 import FP, LR, SP, XZR, Arm64Asm
 from silicon.macho import emit_macho_arm64
@@ -59,7 +64,7 @@ def _build_coverage_binary(out_path: pathlib.Path) -> dict:
     asm.str_w_reg_lsl2(3, SP, 4)
     asm.ldr_w_reg_lsl2(5, SP, 4)
 
-    # Scalar FP64
+    # Scalar FP64 (including fmax_d, fmin_d, stp_d_pre, ldp_d_post)
     asm.ldr_d_lit(0, "c_one")
     asm.scvtf_d_x(1, 3)
     asm.ucvtf_d_x(2, 5)
@@ -72,6 +77,10 @@ def _build_coverage_binary(out_path: pathlib.Path) -> dict:
     asm.fsqrt_d(9, 7)
     asm.fabs_d(10, 8)
     asm.fneg_d(11, 10)
+    asm.fmax_d(12, 9, 10)
+    asm.fmin_d(13, 9, 10)
+    asm.stp_d_pre(12, 13, SP, -16)
+    asm.ldp_d_post(12, 13, SP, 16)
     asm.fcmp_d(9, 10)
     asm.fcmp_d_zero(11)
     asm.fcvtns_x_d(6, 9)
@@ -126,6 +135,89 @@ def _build_coverage_binary(out_path: pathlib.Path) -> dict:
     return emit_macho_arm64(machine_bytes, code_len, out_path, identifier="test_arm64_coverage")
 
 
+def test_arm64_encoder_bit_patterns_portable() -> None:
+    """Verify exact 32-bit AArch64 instruction words and label fixups on any OS."""
+    asm = Arm64Asm()
+    asm.add_f64_const("c_two", 2.0)
+
+    asm.cmp_imm(0, 2)  # cmp x0, #2 -> 0xF100081F
+    asm.b_cond("ge", "ok")  # +16 bytes -> imm19=4 -> 0x5400008A
+    asm.movz(0, 1)  # 0xD2800020
+    asm.movz(16, 1)  # 0xD2800030
+    asm.svc(0x80)  # 0xD4001001
+    asm.label("ok")
+    asm.fmax_d(0, 1, 2)  # 0x1E624820
+    asm.fmin_d(3, 4, 5)  # 0x1E655883
+    asm.stp_d_pre(8, 9, SP, -16)  # imm7=-2 (0x7E) -> 0x6DBF27E8
+    asm.ldp_d_post(8, 9, SP, 16)  # imm7=+2 (0x02) -> 0x6CC127E8
+    asm.fmla_2d(18, 16, 19)  # 0x4E73CE12
+    asm.faddp_d(14, 18)  # 0x7E70DA4E
+    asm.ldr_d_lit(0, "c_two")  # literal load to rodata at code_len
+    asm.ret()  # 0xD65F03C0
+
+    raw, code_len = asm.assemble()
+    assert code_len % 16 == 0
+    words = struct.unpack_from(f"<{code_len // 4}I", raw, 0)
+
+    assert words[0] == 0xF100081F
+    assert words[1] == 0x5400008A
+    assert words[2] == 0xD2800020
+    assert words[3] == 0xD2800030
+    assert words[4] == 0xD4001001
+    assert words[5] == 0x1E624820
+    assert words[6] == 0x1E655883
+    assert words[7] == 0x6DBF27E8
+    assert words[8] == 0x6CC127E8
+    assert words[9] == 0x4E73CE12
+    assert words[10] == 0x7E70DA4E
+
+    # Verify PC-relative LDR Dt literal resolves to c_two (2.0) at code_len
+    ldr_word = words[11]
+    assert (ldr_word & 0xFF00001F) == 0x5C000000
+    imm19 = (ldr_word >> 5) & 0x7FFFF
+    target_off = 11 * 4 + (imm19 << 2)
+    assert target_off == code_len
+    assert struct.unpack_from("<d", raw, target_off)[0] == 2.0
+    assert words[12] == 0xD65F03C0
+
+    # Verify defensive validation errors
+    with pytest.raises(ValueError, match="Invalid register"):
+        Arm64Asm().movz(32, 0)
+    dup = Arm64Asm()
+    dup.label("x")
+    with pytest.raises(ValueError, match="Duplicate label"):
+        dup.label("x")
+    bad_ref = Arm64Asm()
+    bad_ref.b("missing_target")
+    with pytest.raises(KeyError, match="Unresolved label"):
+        bad_ref.assemble()
+
+
+def test_macho_container_and_codesig_hashes_portable(tmp_path: pathlib.Path) -> None:
+    """Verify Mach-O 64-bit layout, optional __DATA/__bss, and SHA-256 CodeDirectory on any OS."""
+    bin_path = tmp_path / "coverage_arm64"
+    meta = _build_coverage_binary(bin_path)
+    assert meta["instruction_count"] > 70
+
+    raw = bin_path.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == meta["sha256"]
+    magic, cputype, _sub, ftype, ncmds, sizeofcmds, flags, _res = struct.unpack_from("<IIIIIIII", raw, 0)
+    assert (magic, cputype, ftype, flags) == (0xFEEDFACF, 0x0100000C, 2, 0x00200085)
+    assert 32 + sizeofcmds <= 0x1000
+
+    # Also verify optional __DATA BSS segment path
+    asm = Arm64Asm()
+    asm.movz(0, 0)
+    asm.movz(16, 1)
+    asm.svc(0x80)
+    mbytes, clen = asm.assemble()
+    bss_bin = tmp_path / "with_bss_arm64"
+    emit_macho_arm64(mbytes, clen, bss_bin, identifier="test_bss", bss_size=4096)
+    bss_raw = bss_bin.read_bytes()
+    n_bss_cmds = struct.unpack_from("<I", bss_raw, 16)[0]
+    assert n_bss_cmds == ncmds + 1
+
+
 def _disassemble(binary: pathlib.Path) -> list[str]:
     proc = subprocess.run(
         ["otool", "-tv", str(binary)],
@@ -141,6 +233,7 @@ def _disassemble(binary: pathlib.Path) -> list[str]:
     return lines
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires macOS Apple Silicon (otool)")
 def test_arm64_encoder_disassembles_cleanly(tmp_path: pathlib.Path) -> None:
     bin_path = tmp_path / "coverage_arm64"
     meta = _build_coverage_binary(bin_path)
@@ -178,6 +271,10 @@ def test_arm64_encoder_disassembles_cleanly(tmp_path: pathlib.Path) -> None:
         r"\bfmadd\s+d7,\s*d1,\s*d2,\s*d0",
         r"\bfmsub\s+d8,\s*d1,\s*d2,\s*d7",
         r"\bfsqrt\s+d9,\s*d7",
+        r"\bfmax\s+d12,\s*d9,\s*d10",
+        r"\bfmin\s+d13,\s*d9,\s*d10",
+        r"\bstp\s+d12,\s*d13,\s*\[sp,\s*#-0x10\]!",
+        r"\bldp\s+d12,\s*d13,\s*\[sp\],\s*#0x10",
         r"\bfcvtns\s+x6,\s*d9",
         r"\bfmov\s+x8,\s*d9",
         r"\bfmov\s+d12,\s*x8",
@@ -192,6 +289,7 @@ def test_arm64_encoder_disassembles_cleanly(tmp_path: pathlib.Path) -> None:
     assert not missing, f"Missing expected mnemonics in otool output: {missing}\n{text}"
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires macOS Apple Silicon (codesign/XNU)")
 def test_emitted_macho_executes_and_verifies_codesig(tmp_path: pathlib.Path) -> None:
     asm = Arm64Asm()
     asm.movz(0, 42)

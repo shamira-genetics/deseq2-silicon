@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -80,7 +81,7 @@ def format_ms(val: float) -> str:
     return f"{val:.1f} ms"
 
 
-def make_speedup_chart(data: dict[str, Any]) -> Path:
+def make_speedup_chart(data: dict[str, Any], assets_dir: Path = ASSETS_DIR) -> Path:
     fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.9), sharey=True)
     fig.subplots_adjust(left=0.12, right=0.97, top=0.73, bottom=0.17, wspace=0.14)
 
@@ -142,6 +143,17 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
     # Single inverted y-axis across shared subplots with clean margin below bottom bar for callout box
     axes[0].set_ylim(len(IMPL_ORDER) - 0.1, -0.55)
 
+    proto = data.get("protocol")
+    if isinstance(proto, dict):
+        warmup_runs = proto.get("warmup_runs", 0)
+        warmup_txt = f"{warmup_runs} warmup per impl" if warmup_runs else "no warmup"
+    else:
+        warmup_txt = "native warmup only"
+    first_impls = data["workloads"]["gse233370_soybean_scn"]["implementations"]
+    n_nat = first_impls["raw_arm64"]["n_runs"]
+    n_p8 = first_impls["pydeseq2_8cpu"]["n_runs"]
+    n_p1 = first_impls["pydeseq2_1cpu"]["n_runs"]
+
     fig.suptitle(
         "DESeq2 End-to-End Latency & Speedup on Real Plant Transcriptomes",
         fontsize=14.8,
@@ -151,7 +163,7 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
     fig.text(
         0.5,
         0.885,
-        f"{cpu}  •  Fresh processes (native warmup only), I/O, Cox-Reid APL, "
+        f"{cpu}  •  Fresh processes ({warmup_txt}), I/O, Cox-Reid APL, "
         "MAP shrinkage, NB-GLM IRLS, Wald test & BH FDR",
         ha="center",
         fontsize=9.4,
@@ -162,13 +174,13 @@ def make_speedup_chart(data: dict[str, Any]) -> Path:
         0.04,
         "Sources: Sultana et al. (2024, MPMI, PMID 39392447) GSE233370; "
         "Ozdemir et al. (2024, Hort. Res. 11:uhae206) GSE232828. "
-        "Median of 7 runs (native) / 2 (8-CPU) / 1 (1-CPU).",
+        f"Median of {n_nat} runs (native) / {n_p8} (8-CPU) / {n_p1} (1-CPU).",
         ha="center",
         fontsize=8.2,
         color=MUTED,
     )
 
-    out_path = ASSETS_DIR / "benchmark_speedup.png"
+    out_path = assets_dir / "benchmark_speedup.png"
     fig.savefig(out_path)
     plt.close(fig)
     return out_path
@@ -194,7 +206,7 @@ def run_silicon_soybean_dump() -> np.ndarray:
             tmp_path.unlink()
 
 
-def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
+def make_footprint_and_volcano_chart(data: dict[str, Any], assets_dir: Path = ASSETS_DIR) -> Path:
     soy_wl = data["workloads"]["gse233370_soybean_scn"]
     soy_impls = soy_wl["implementations"]
     soy_acc = soy_wl["accuracy"]["raw_arm64"]
@@ -436,15 +448,36 @@ def make_footprint_and_volcano_chart(data: dict[str, Any]) -> Path:
         color=MUTED,
     )
 
-    out_path = ASSETS_DIR / "footprint_and_volcano.png"
+    out_path = assets_dir / "footprint_and_volcano.png"
     fig.savefig(out_path)
     plt.close(fig)
     return out_path
 
 
-def main() -> int:
-    if not RESULTS_JSON.exists():
-        print(f"Missing archived Apple M5 results: {RESULTS_JSON}", file=sys.stderr)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--results",
+        type=Path,
+        default=RESULTS_JSON,
+        help=f"Benchmark JSON to plot (default: {RESULTS_JSON.relative_to(ROOT)})",
+    )
+    parser.add_argument(
+        "--assets-dir",
+        type=Path,
+        default=ASSETS_DIR,
+        help=f"Directory to write generated PNG charts (default: {ASSETS_DIR.relative_to(ROOT)})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    results_path = args.results
+    assets_dir = args.assets_dir
+
+    if not results_path.exists():
+        print(f"Missing benchmark results JSON: {results_path}", file=sys.stderr)
         return 1
     if not SILICON_BIN.exists():
         print(f"Missing {SILICON_BIN}; build raw ARM64 binary first.", file=sys.stderr)
@@ -452,13 +485,17 @@ def main() -> int:
 
     verify_inputs()
     setup_rc()
-    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-    data = json.loads(RESULTS_JSON.read_text(encoding="utf-8"))
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    data = json.loads(results_path.read_text(encoding="utf-8"))
 
-    p2 = make_footprint_and_volcano_chart(data)
-    p1 = make_speedup_chart(data)
-    print(f"Wrote {p1.relative_to(ROOT)}")
-    print(f"Wrote {p2.relative_to(ROOT)}")
+    p2 = make_footprint_and_volcano_chart(data, assets_dir=assets_dir)
+    p1 = make_speedup_chart(data, assets_dir=assets_dir)
+    for out_p in (p1, p2):
+        try:
+            disp = out_p.relative_to(ROOT)
+        except ValueError:
+            disp = out_p
+        print(f"Wrote {disp}")
     return 0
 
 

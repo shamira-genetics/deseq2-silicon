@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.metadata
 import json
 import os
 import platform
 import re
+import site
 import statistics
 import subprocess
 import sys
 import sysconfig
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -100,24 +103,38 @@ def sysctl_value(key: str) -> str:
         return "unknown"
 
 
-def dir_size_bytes(path: Path) -> int:
+def dirs_size_bytes(paths: Iterable[Path]) -> int:
     total = 0
     seen: set[tuple[int, int]] = set()
-    if not path.exists():
-        return 0
-    for root, _dirs, files in os.walk(path):
-        for fname in files:
-            fpath = Path(root) / fname
-            try:
-                st = fpath.stat()
-            except OSError:
-                continue
-            key = (st.st_dev, st.st_ino)
-            if key in seen:
-                continue
-            seen.add(key)
-            total += st.st_size
+    resolved_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for p in paths:
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp.is_dir() and rp not in seen_dirs:
+            seen_dirs.add(rp)
+            resolved_dirs.append(rp)
+
+    for path in resolved_dirs:
+        for root, _dirs, files in os.walk(path):
+            for fname in files:
+                fpath = Path(root) / fname
+                try:
+                    st = fpath.stat()
+                except OSError:
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                total += st.st_size
     return total
+
+
+def dir_size_bytes(path: Path) -> int:
+    return dirs_size_bytes([path])
 
 
 def measure_package_stack_bytes(pkg_names: list[str]) -> dict[str, Any]:
@@ -125,6 +142,16 @@ def measure_package_stack_bytes(pkg_names: list[str]) -> dict[str, Any]:
     seen_inodes: set[tuple[int, int]] = set()
     total_bytes = 0
     missing: list[str] = []
+    site_candidates: list[Path] = []
+
+    sys_paths = sysconfig.get_paths()
+    for key in ("purelib", "platlib"):
+        val = sys_paths.get(key)
+        if val:
+            site_candidates.append(Path(val))
+    if hasattr(site, "getsitepackages"):
+        for sp in site.getsitepackages():
+            site_candidates.append(Path(sp))
 
     for pkg in pkg_names:
         try:
@@ -132,6 +159,12 @@ def measure_package_stack_bytes(pkg_names: list[str]) -> dict[str, Any]:
         except importlib.metadata.PackageNotFoundError:
             missing.append(pkg)
             continue
+        try:
+            dist_root = Path(dist.locate_file(""))
+            if dist_root.is_dir():
+                site_candidates.append(dist_root)
+        except OSError:
+            pass
         pkg_bytes = 0
         files = dist.files or []
         for rel in files:
@@ -150,8 +183,7 @@ def measure_package_stack_bytes(pkg_names: list[str]) -> dict[str, Any]:
         per_pkg_bytes[pkg] = pkg_bytes
         total_bytes += pkg_bytes
 
-    site_dir = Path(sysconfig.get_paths()["purelib"])
-    site_bytes = dir_size_bytes(site_dir)
+    site_bytes = dirs_size_bytes(site_candidates)
 
     return {
         "packages_bytes": per_pkg_bytes,
@@ -333,7 +365,41 @@ def summarize_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--native-runs",
+        type=int,
+        default=7,
+        help="Timed runs per native implementation (default: 7)",
+    )
+    parser.add_argument(
+        "--python-runs",
+        type=int,
+        default=5,
+        help="Timed runs per PyDESeq2 configuration (default: 5)",
+    )
+    parser.add_argument(
+        "--warmup",
+        type=int,
+        default=1,
+        help="Warmup runs before timing for every implementation (default: 1)",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=OUT_JSON,
+        help=f"Output JSON path (default: {OUT_JSON.relative_to(ROOT)})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.native_runs < 1 or args.python_runs < 1 or args.warmup < 0:
+        print("Run counts must be >= 1 and warmup must be >= 0", file=sys.stderr)
+        return 1
+
     for required in (SILICON_BIN, C_BIN, PY_SCRIPT):
         if not required.exists():
             print(f"Missing required artifact: {required}", file=sys.stderr)
@@ -362,6 +428,12 @@ def main() -> int:
 
     results: dict[str, Any] = {
         "reference_pydeseq2_version": manifest["pydeseq2_version"],
+        "protocol": {
+            "native_runs": args.native_runs,
+            "python_runs": args.python_runs,
+            "warmup_runs": args.warmup,
+            "warmup_scope": "all_implementations",
+        },
         "machine": {
             "cpu": sysctl_value("machdep.cpu.brand_string"),
             "ncpu": int(sysctl_value("hw.ncpu")) if sysctl_value("hw.ncpu").isdigit() else None,
@@ -382,10 +454,10 @@ def main() -> int:
     }
 
     impl_specs = [
-        ("raw_arm64", lambda b: [str(SILICON_BIN), str(b)], 7),
-        ("c_o3", lambda b: [str(C_BIN), str(b)], 7),
-        ("pydeseq2_8cpu", lambda b: [sys.executable, str(PY_SCRIPT), str(b), "8"], 2),
-        ("pydeseq2_1cpu", lambda b: [sys.executable, str(PY_SCRIPT), str(b), "1"], 1),
+        ("raw_arm64", lambda b: [str(SILICON_BIN), str(b)], args.native_runs),
+        ("c_o3", lambda b: [str(C_BIN), str(b)], args.native_runs),
+        ("pydeseq2_8cpu", lambda b: [sys.executable, str(PY_SCRIPT), str(b), "8"], args.python_runs),
+        ("pydeseq2_1cpu", lambda b: [sys.executable, str(PY_SCRIPT), str(b), "1"], args.python_runs),
     ]
 
     for wl in WORKLOADS:
@@ -418,8 +490,9 @@ def main() -> int:
         # Keep accuracy runs after timing so they do not prewarm the binaries.
         timed_runs = {}
         for impl_name, cmd_fn, n_runs in impl_specs:
-            warmup = int(impl_name in ("raw_arm64", "c_o3"))
-            timed_runs[impl_name] = [run_timed_cmd(cmd_fn(bin_path)) for _ in range(n_runs + warmup)]
+            timed_runs[impl_name] = [
+                run_timed_cmd(cmd_fn(bin_path)) for _ in range(n_runs + args.warmup)
+            ]
 
         print("  Evaluating accuracy vs PyDESeq2 reference...")
         for acc_name, exe in (("raw_arm64", SILICON_BIN), ("c_o3", C_BIN)):
@@ -439,7 +512,7 @@ def main() -> int:
             expected = {"N_GENES": n_genes, "N_SAMPLES": n_samples, **counts}
             for i, run in enumerate(runs, 1):
                 validate_run_summary(run["kv"], expected, f"{wid} {impl_name} invocation {i}")
-            # Validate the native warmup too, but exclude it from the measurements.
+            # Validate warmup invocations too, but exclude them from timing/RSS summaries.
             summary = summarize_runs(runs[-n_runs:])
             wl_entry["implementations"][impl_name] = summary
             print(
@@ -454,9 +527,14 @@ def main() -> int:
 
         results["workloads"][wid] = wl_entry
 
-    OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"\nWrote {OUT_JSON.relative_to(ROOT)}")
+    out_path = args.out
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    try:
+        rel_out = out_path.relative_to(ROOT)
+    except ValueError:
+        rel_out = out_path
+    print(f"\nWrote {rel_out}")
     return 0
 
 

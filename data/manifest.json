@@ -7,6 +7,9 @@
   "files": [
     {
       "name": "gse233370_soybean_scn",
+      "geo_accession": "GSE233370",
+      "source_url": "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE233nnn/GSE233370/suppl/GSE233370_Resistant_and_Susceptible_SCN_response_HTseqALL.xlsx",
+      "source_sha256": "b19df860b72d8931e78e0d7545284648cc58a24b5943b8938db4a3d2ed8e13fa",
       "file": "data/gse233370_soybean_scn.bin",
       "genes_file": "data/gse233370_genes.txt",
       "genes_file_sha256": "d0b57a81a9d39d91bc657d8054ea7aa9fbdf9cb895872f5b565d6151613c80e1",
@@ -17,6 +20,20 @@
       "P": 2,
       "size_bytes": 2132096,
       "sha256": "8cb54f6aa220db0dd1321bbb56c1ab1601cace09bbaa1625970b32852e8403c9",
+      "samples": [
+        {"column_idx": 0, "gsm_id": "GSM7426413", "source_column": "072Control_R1", "condition": 0, "condition_label": "control", "line_or_timepoint": "Gm072", "replicate": 1},
+        {"column_idx": 1, "gsm_id": "GSM7426414", "source_column": "072Control_R2", "condition": 0, "condition_label": "control", "line_or_timepoint": "Gm072", "replicate": 2},
+        {"column_idx": 2, "gsm_id": "GSM7426415", "source_column": "072Control_R3", "condition": 0, "condition_label": "control", "line_or_timepoint": "Gm072", "replicate": 3},
+        {"column_idx": 3, "gsm_id": "GSM7426422", "source_column": "137Control_R1", "condition": 0, "condition_label": "control", "line_or_timepoint": "Gm137", "replicate": 1},
+        {"column_idx": 4, "gsm_id": "GSM7426423", "source_column": "137Control_R2", "condition": 0, "condition_label": "control", "line_or_timepoint": "Gm137", "replicate": 2},
+        {"column_idx": 5, "gsm_id": "GSM7426424", "source_column": "137Control_R3", "condition": 0, "condition_label": "control", "line_or_timepoint": "Gm137", "replicate": 3},
+        {"column_idx": 6, "gsm_id": "GSM7426407", "source_column": "072Race3_R1", "condition": 1, "condition_label": "scn_race3", "line_or_timepoint": "Gm072", "replicate": 1},
+        {"column_idx": 7, "gsm_id": "GSM7426408", "source_column": "072Race3_R2", "condition": 1, "condition_label": "scn_race3", "line_or_timepoint": "Gm072", "replicate": 2},
+        {"column_idx": 8, "gsm_id": "GSM7426409", "source_column": "072Race3_R3", "condition": 1, "condition_label": "scn_race3", "line_or_timepoint": "Gm072", "replicate": 3},
+        {"column_idx": 9, "gsm_id": "GSM7426416", "source_column": "137Race3_R1", "condition": 1, "condition_label": "scn_race3", "line_or_timepoint": "Gm137", "replicate": 1},
+        {"column_idx": 10, "gsm_id": "GSM7426417", "source_column": "137Race3_R2", "condition": 1, "condition_label": "scn_race3", "line_or_timepoint": "Gm137", "replicate": 2},
+        {"column_idx": 11, "gsm_id": "GSM7426418", "source_column": "137Race3_R3", "condition": 1, "condition_label": "scn_race3", "line_or_timepoint": "Gm137", "replicate": 3}
+      ],
       "pydeseq2_oracle": {
         "pydeseq2_1cpu_ms": 28362.9,
         "size_factors": [
@@ -85,6 +102,9 @@
     },
     {
       "name": "gse232828_tomato_rkn",
+      "geo_accession": "GSE232828",
+      "source_url": "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE232nnn/GSE232828/suppl/GSE232828_HTSEQ_COUNTS.xlsx",
+      "source_sha256": "c0cd4db6c98791f3192539a271261d8489bd4fbf64392fb83cc5dc8e3a908a84",
       "file": "data/gse232828_tomato_rkn.bin",
       "genes_file": "data/gse232828_genes.txt",
       "genes_file_sha256": "7a17e27402e7343725de46d2024df17308993e4906ab9b603a298c7c171bf1eb",
@@ -95,6 +115,20 @@
       "P": 2,
       "size_bytes": 1626944,
       "sha256": "a0281258e6a632f13025f099e8c404530ee4fc4e1c7576cb6c0dc04dbfc863e4",
+      "samples": [
+        {"column_idx": 0, "gsm_id": "GSM7384096", "source_column": "RKN_4_WR_1.counts.txt", "condition": 0, "condition_label": "control_whole_root", "line_or_timepoint": "Day14_4dpi", "replicate": 1},
+        {"column_idx": 1, "gsm_id": "GSM7384097", "source_column": "RKN_4_WR_2.counts.txt", "condition": 0, "condition_label": "control_whole_root", "line_or_timepoint": "Day14_4dpi", "replicate": 2},
+        {"column_idx": 2, "gsm_id": "GSM7384098", "source_column": "RKN_4_WR_3.counts.txt", "condition": 0, "condition_label": "control_whole_root", "line_or_timepoint": "Day14_4dpi", "replicate": 3},
+        {"column_idx": 3, "gsm_id": "GSM7384105", "source_column": "RKN_11_WR_1.counts.txt", "condition": 0, "condition_label": "control_whole_root", "line_or_timepoint": "Day21_11dpi", "replicate": 1},
+        {"column_idx": 4, "gsm_id": "GSM7384106", "source_column": "RKN_11_WR_2.counts.txt", "condition": 0, "condition_label": "control_whole_root", "line_or_timepoint": "Day21_11dpi", "replicate": 2},
+        {"column_idx": 5, "gsm_id": "GSM7384107", "source_column": "RKN_11_WR_3.counts.txt", "condition": 0, "condition_label": "control_whole_root", "line_or_timepoint": "Day21_11dpi", "replicate": 3},
+        {"column_idx": 6, "gsm_id": "GSM7384102", "source_column": "RKN_4_gall_1.counts.txt", "condition": 1, "condition_label": "gall", "line_or_timepoint": "Day14_4dpi", "replicate": 1},
+        {"column_idx": 7, "gsm_id": "GSM7384103", "source_column": "RKN_4_gall_2.counts.txt", "condition": 1, "condition_label": "gall", "line_or_timepoint": "Day14_4dpi", "replicate": 2},
+        {"column_idx": 8, "gsm_id": "GSM7384104", "source_column": "RKN_4_gall_3.counts.txt", "condition": 1, "condition_label": "gall", "line_or_timepoint": "Day14_4dpi", "replicate": 3},
+        {"column_idx": 9, "gsm_id": "GSM7384111", "source_column": "RKN_11_gall_1.counts.txt", "condition": 1, "condition_label": "gall", "line_or_timepoint": "Day21_11dpi", "replicate": 1},
+        {"column_idx": 10, "gsm_id": "GSM7384112", "source_column": "RKN_11_gall_2.counts.txt", "condition": 1, "condition_label": "gall", "line_or_timepoint": "Day21_11dpi", "replicate": 2},
+        {"column_idx": 11, "gsm_id": "GSM7384113", "source_column": "RKN_11_gall_3.counts.txt", "condition": 1, "condition_label": "gall", "line_or_timepoint": "Day21_11dpi", "replicate": 3}
+      ],
       "pydeseq2_oracle": {
         "pydeseq2_1cpu_ms": 23987.4,
         "size_factors": [

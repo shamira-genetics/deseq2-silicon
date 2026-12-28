@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "deseq2-silicon"
 version = "0.1.0"
@@ -11,13 +15,16 @@ dependencies = []
 
 [project.optional-dependencies]
 bench = [
-    "pydeseq2>=0.5",
-    "numpy>=2.0",
-    "pandas>=2.2",
-    "scipy>=1.14",
-    "matplotlib>=3.9",
-    "pytest>=8.3",
+    "pydeseq2==0.7.0",
+    "numpy>=2.0,<3",
+    "pandas>=2.2,<3",
+    "scipy>=1.14,<2",
+    "matplotlib>=3.9,<4",
+    "pytest>=8.3,<10",
 ]
+
+[tool.setuptools.packages.find]
+include = ["silicon*"]
 
 [tool.ruff]
 line-length = 110

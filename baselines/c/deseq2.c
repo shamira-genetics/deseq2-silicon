@@ -14,12 +14,14 @@
 #define TREND_ITERS 10
 #define FINAL_GLM_ITERS 10
 #define MAGIC_LEN 8
+#define MAX_DIM (1ULL << 55)
 
 static const char EXPECTED_MAGIC[MAGIC_LEN] = {'C', '2', 'S', 'D', 'E', 'Q', '0', '1'};
 
 typedef struct {
     size_t idx;
     double val;
+    double abs_stat;
 } IndexedDouble;
 
 static int cmp_double(const void *a, const void *b) {
@@ -35,6 +37,12 @@ static int cmp_indexed_pval_asc(const void *a, const void *b) {
         return -1;
     }
     if (ia->val > ib->val) {
+        return 1;
+    }
+    if (ia->abs_stat > ib->abs_stat) {
+        return -1;
+    }
+    if (ia->abs_stat < ib->abs_stat) {
         return 1;
     }
     return (ia->idx > ib->idx) - (ia->idx < ib->idx);
@@ -243,13 +251,36 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    if (p_u64 != 2 || g_u64 == 0 || m_u64 < 3) {
+    if (p_u64 != 2 || g_u64 == 0 || m_u64 < 3 || g_u64 >= MAX_DIM || m_u64 >= MAX_DIM) {
         fprintf(stderr, "Error: unsupported dimensions G=%llu M=%llu P=%llu\n",
                 (unsigned long long)g_u64,
                 (unsigned long long)m_u64,
                 (unsigned long long)p_u64);
         fclose(fp);
         return 4;
+    }
+
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fprintf(stderr, "Error: cannot determine input file size\n");
+        fclose(fp);
+        return 3;
+    }
+    long file_size_l = ftell(fp);
+    if (file_size_l < 32 || fseek(fp, 32, SEEK_SET) != 0) {
+        fprintf(stderr, "Error: invalid input file size\n");
+        fclose(fp);
+        return 6;
+    }
+    uint64_t payload = (uint64_t)file_size_l - 32ULL;
+    uint64_t per_sample = 16ULL + 4ULL * g_u64;
+    if (payload / per_sample != m_u64 || payload % per_sample != 0ULL) {
+        fprintf(stderr, "Error: file size %ld does not match header G=%llu M=%llu P=%llu\n",
+                file_size_l,
+                (unsigned long long)g_u64,
+                (unsigned long long)m_u64,
+                (unsigned long long)p_u64);
+        fclose(fp);
+        return 6;
     }
 
     size_t G = (size_t)g_u64;
@@ -280,6 +311,29 @@ int main(int argc, char **argv) {
     }
     fclose(fp);
 
+    size_t n0 = 0, n1 = 0;
+    for (size_t j = 0; j < M; ++j) {
+        double x0_j = x_mat[j * P + 0];
+        double x1_j = x_mat[j * P + 1];
+        if (x0_j != 1.0 || (x1_j != 0.0 && x1_j != 1.0)) {
+            fprintf(stderr, "Error: design row %zu must be [1, 0] or [1, 1]\n", j);
+            free(x_mat);
+            free(counts);
+            return 4;
+        }
+        if (x1_j == 0.0) {
+            n0++;
+        } else {
+            n1++;
+        }
+    }
+    if (n0 == 0 || n1 == 0) {
+        fprintf(stderr, "Error: both design groups must have at least one sample\n");
+        free(x_mat);
+        free(counts);
+        return 4;
+    }
+
     double *sf = (double *)malloc(M * sizeof(double));
     double *log_sf = (double *)malloc(M * sizeof(double));
     double *x1 = (double *)malloc(M * sizeof(double));
@@ -308,20 +362,35 @@ int main(int argc, char **argv) {
         !base_mean || !m0 || !m1 || !alpha_arr || !u_mle ||
         !lfc || !lfc_se || !stat || !pval || !padj || !pval_order) {
         fprintf(stderr, "Error: workspace allocation failed\n");
+        free(pval_order);
+        free(padj);
+        free(pval);
+        free(stat);
+        free(lfc_se);
+        free(lfc);
+        free(u_mle);
+        free(alpha_arr);
+        free(m1);
+        free(m0);
+        free(base_mean);
+        free(sort_buf);
+        free(idx_buf);
+        free(geo_log);
+        free(log_mu_tmp);
+        free(mu_tmp);
+        free(x1);
+        free(log_sf);
+        free(sf);
+        free(counts);
+        free(x_mat);
         return 7;
     }
 
-    size_t n0 = 0, n1 = 0;
     for (size_t j = 0; j < M; ++j) {
         x1[j] = x_mat[j * P + 1];
-        if (x1[j] == 0.0) {
-            n0++;
-        } else {
-            n1++;
-        }
     }
-    double inv_n0 = 1.0 / (n0 > 0 ? (double)n0 : 1.0);
-    double inv_n1 = 1.0 / (n1 > 0 ? (double)n1 : 1.0);
+    double inv_n0 = 1.0 / (double)n0;
+    double inv_n1 = 1.0 / (double)n1;
 
     /* Stage 1: Median-of-ratios size factors */
     size_t n_pos = 0;
@@ -507,6 +576,7 @@ int main(int argc, char **argv) {
         pval[g] = p;
         pval_order[g].idx = g;
         pval_order[g].val = p;
+        pval_order[g].abs_stat = fabs(z);
     }
 
     qsort(pval_order, G, sizeof(IndexedDouble), cmp_indexed_pval_asc);

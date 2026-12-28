@@ -71,35 +71,6 @@ OFF_INV_2PRIOR_VAR = 248
 STATE_HEADER_BYTES = 256
 
 
-# ---------------- Local ARM64 Opcode Helpers ----------------
-
-
-def _fmax_d(asm: Arm64Asm, dd: int, dn: int, dm: int) -> None:
-    """FMAX Dd, Dn, Dm (IEEE-754 FP64 scalar maximum)."""
-    asm.emit(0x1E604800 | ((dm & 0x1F) << 16) | ((dn & 0x1F) << 5) | (dd & 0x1F))
-
-
-def _fmin_d(asm: Arm64Asm, dd: int, dn: int, dm: int) -> None:
-    """FMIN Dd, Dn, Dm (IEEE-754 FP64 scalar minimum)."""
-    asm.emit(0x1E605800 | ((dm & 0x1F) << 16) | ((dn & 0x1F) << 5) | (dd & 0x1F))
-
-
-def _stp_d_pre(asm: Arm64Asm, dt1: int, dt2: int, rn: int, simm_bytes: int) -> None:
-    """STP Dt1, Dt2, [Xn, #simm]! (push pair of FP64 registers)."""
-    assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
-    imm7 = (simm_bytes // 8) & 0x7F
-    w = 0x6D800000 | (imm7 << 15) | ((dt2 & 0x1F) << 10) | ((rn & 0x1F) << 5) | (dt1 & 0x1F)
-    asm.emit(w)
-
-
-def _ldp_d_post(asm: Arm64Asm, dt1: int, dt2: int, rn: int, simm_bytes: int) -> None:
-    """LDP Dt1, Dt2, [Xn], #simm (pop pair of FP64 registers)."""
-    assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
-    imm7 = (simm_bytes // 8) & 0x7F
-    w = 0x6CC00000 | (imm7 << 15) | ((dt2 & 0x1F) << 10) | ((rn & 0x1F) << 5) | (dt1 & 0x1F)
-    asm.emit(w)
-
-
 def _emit_res_addr(asm: Arm64Asm, rd: int, g_reg: int) -> None:
     """Compute rd = results_ptr (x24) + g_reg * 48 (without clobbering g_reg)."""
     asm.add(rd, g_reg, g_reg, shift_lsl=1)  # 3 * g
@@ -247,9 +218,9 @@ def _emit_exp_f64(asm: Arm64Asm) -> None:
     """_exp_f64(d0) -> d0. Leaf function; clobbers x0, d0-d3 only."""
     asm.label("_exp_f64")
     asm.ldr_d_lit(1, "c_700")
-    _fmin_d(asm, 0, 0, 1)
+    asm.fmin_d(0, 0, 1)
     asm.ldr_d_lit(1, "c_neg700")
-    _fmax_d(asm, 0, 0, 1)
+    asm.fmax_d(0, 0, 1)
 
     asm.ldr_d_lit(1, "c_inv_ln2")
     asm.fmul_d(2, 0, 1)
@@ -292,7 +263,7 @@ def _emit_lgamma_f64(asm: Arm64Asm) -> None:
     """_lgamma_f64(d0) -> d0 for z > 0. Clobbers x0-x2, d0-d4 only."""
     asm.label("_lgamma_f64")
     asm.stp_pre(FP, LR, SP, -16)
-    _stp_d_pre(asm, 8, 9, SP, -16)
+    asm.stp_d_pre(8, 9, SP, -16)
 
     asm.fmov_d(8, 0)  # d8 = z
     asm.ldr_d_lit(9, "c_one")  # d9 = prod = 1.0
@@ -337,7 +308,7 @@ def _emit_lgamma_f64(asm: Arm64Asm) -> None:
 
     asm.label("_lg_done")
     asm.fmov_d(0, 8)
-    _ldp_d_post(asm, 8, 9, SP, 16)
+    asm.ldp_d_post(8, 9, SP, 16)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
 
@@ -354,7 +325,7 @@ def _emit_erfc_f64(asm: Arm64Asm) -> None:
 
     asm.label("_erfc_in_range")
     asm.stp_pre(FP, LR, SP, -16)
-    _stp_d_pre(asm, 8, 9, SP, -16)
+    asm.stp_d_pre(8, 9, SP, -16)
     asm.fmov_d(8, 0)  # d8 = x
 
     asm.fmul_d(0, 8, 8)
@@ -404,7 +375,7 @@ def _emit_erfc_f64(asm: Arm64Asm) -> None:
     asm.fmul_d(0, 0, 2)
 
     asm.label("_erfc_done")
-    _ldp_d_post(asm, 8, 9, SP, 16)
+    asm.ldp_d_post(8, 9, SP, 16)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
 
@@ -633,7 +604,7 @@ def _emit_eval_cr_apl(asm: Arm64Asm) -> None:
     asm.fmul_d(0, 21, 23)
     asm.fmsub_d(0, 22, 22, 0)
     asm.ldr_d_lit(1, "c_tiny")
-    _fmax_d(asm, 0, 0, 1)
+    asm.fmax_d(0, 0, 1)
     asm.bl("_ln_f64")
     asm.ldr_d_lit(1, "c_half")
     asm.fmsub_d(20, 1, 0, 20)
@@ -747,7 +718,7 @@ def _emit_fill_mu_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d_reg_lsl3(1, 3, 7)  # sf[j]
     asm.fmul_d(0, 0, 1)
     asm.ldr_d_lit(1, "c_half")
-    _fmax_d(asm, 0, 0, 1)  # DESeq2 min_mu = 0.5
+    asm.fmax_d(0, 0, 1)  # DESeq2 min_mu = 0.5
     asm.str_d_reg_lsl3(0, 5, 7)
     asm.bl("_ln_f64")
     asm.str_d_reg_lsl3(0, 6, 7)
@@ -1020,7 +991,7 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.ldr_d_lit(2, "c_ln_1e8")
     asm.str_d(2, 28, OFF_U_LO)
     asm.ldr_d_lit(2, "c_ten")
-    _fmax_d(asm, 0, 0, 2)
+    asm.fmax_d(0, 0, 2)
     asm.bl("_ln_f64")
     asm.str_d(0, 28, OFF_U_HI)
 
@@ -1253,12 +1224,12 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.fmsub_d(2, 9, 12, 2)  # s11*r0 - s01*r1
     asm.fdiv_d(14, 2, 0)
     asm.ldr_d_lit(3, "c_1e_4")
-    _fmax_d(asm, 14, 14, 3)
+    asm.fmax_d(14, 14, 3)
 
     asm.fmul_d(2, 8, 12)
     asm.fmsub_d(2, 9, 11, 2)  # s00*r1 - s01*r0
     asm.fdiv_d(15, 2, 0)
-    _fmax_d(asm, 15, 15, 3)
+    asm.fmax_d(15, 15, 3)
 
     asm.label("_s3_irls_next")
     asm.subs_imm(12, 12, 1)
@@ -1366,7 +1337,7 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.fmul_d(8, 8, 8)
     asm.fsub_d(8, 8, 2)
     asm.ldr_d_lit(0, "c_0p25")
-    _fmax_d(asm, 8, 8, 0)
+    asm.fmax_d(8, 8, 0)
     asm.str_d(8, 28, OFF_PRIOR_VAR)
 
     asm.label("_s3_store_inv2pv")
@@ -1391,7 +1362,7 @@ def build_deseq2_asm() -> Arm64Asm:
     _emit_res_addr(asm, 3, 13)
     asm.ldr_d(0, 3, 0)  # baseMean
     asm.ldr_d_lit(1, "c_1e_6")
-    _fmax_d(asm, 0, 0, 1)
+    asm.fmax_d(0, 0, 1)
     asm.fdiv_d(0, 13, 0)  # a1 / max(bm, 1e-6)
     asm.fadd_d(0, 0, 12)  # a0 + a1 / max(bm, 1e-6)
     asm.bl("_ln_f64")  # d0 = log_tr
@@ -1432,14 +1403,14 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.ldr(3, 28, OFF_M0)
     asm.ldr_d_reg_lsl3(0, 3, 13)
     asm.ldr_d_lit(1, "c_0p1")
-    _fmax_d(asm, 0, 0, 1)
+    asm.fmax_d(0, 0, 1)
     asm.bl("_ln_f64")
     asm.fmov_d(8, 0)  # d8 = b0
 
     asm.ldr(3, 28, OFF_M1)
     asm.ldr_d_reg_lsl3(0, 3, 13)
     asm.ldr_d_lit(1, "c_0p1")
-    _fmax_d(asm, 0, 0, 1)
+    asm.fmax_d(0, 0, 1)
     asm.bl("_ln_f64")
     asm.fsub_d(9, 0, 8)  # d9 = b1
 
@@ -1464,9 +1435,9 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.ldr_d_reg_lsl3(5, 10, 7)  # d5 = x1_j
     asm.fmadd_d(6, 9, 5, 8)  # d6 = eta = b0 + b1*x1_j
     asm.ldr_d_lit(0, "c_twenty")
-    _fmin_d(asm, 6, 6, 0)
+    asm.fmin_d(6, 6, 0)
     asm.ldr_d_lit(0, "c_neg_twenty")
-    _fmax_d(asm, 6, 6, 0)
+    asm.fmax_d(6, 6, 0)
 
     asm.fmov_d(0, 6)
     asm.bl("_exp_f64")  # d0 = exp(eta)
@@ -1534,14 +1505,14 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.ldr_d_reg_lsl3(5, 10, 7)  # x1_j
     asm.fmadd_d(0, 9, 5, 8)
     asm.ldr_d_lit(1, "c_twenty")
-    _fmin_d(asm, 0, 0, 1)
+    asm.fmin_d(0, 0, 1)
     asm.ldr_d_lit(1, "c_neg_twenty")
-    _fmax_d(asm, 0, 0, 1)
+    asm.fmax_d(0, 0, 1)
     asm.bl("_exp_f64")
     asm.ldr_d_reg_lsl3(1, 14, 7)  # sf[j]
     asm.fmul_d(0, 0, 1)
     asm.ldr_d_lit(1, "c_half")
-    _fmax_d(asm, 0, 0, 1)
+    asm.fmax_d(0, 0, 1)
     asm.ldr_d_lit(1, "c_one")
     asm.fmadd_d(2, 12, 0, 1)
     asm.fdiv_d(7, 0, 2)  # W
@@ -1572,9 +1543,9 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.fmul_d(0, 0, 1)
     asm.bl("_erfc_f64")
     asm.ldr_d_lit(1, "c_zero")
-    _fmax_d(asm, 0, 0, 1)
+    asm.fmax_d(0, 0, 1)
     asm.ldr_d_lit(1, "c_one")
-    _fmin_d(asm, 0, 0, 1)
+    asm.fmin_d(0, 0, 1)
 
     # Store [log2FC, lfcSE, stat, pvalue] into results[g], plus pvalue -> sort_buf[g], g -> idx_buf[g]
     _emit_res_addr(asm, 3, 13)
@@ -1617,7 +1588,7 @@ def build_deseq2_asm() -> Arm64Asm:
     asm.fmul_d(0, 0, 9)  # pval * G
     asm.ucvtf_d_x(1, 6)  # float(r + 1)
     asm.fdiv_d(0, 0, 1)  # q = pval * G / (r + 1)
-    _fmin_d(asm, 8, 8, 0)  # min_q = min(min_q, q)
+    asm.fmin_d(8, 8, 0)  # min_q = min(min_q, q)
 
     _emit_res_addr(asm, 4, 3)
     asm.str_d(8, 4, 40)  # results[g].padj

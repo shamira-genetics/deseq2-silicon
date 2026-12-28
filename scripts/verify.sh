@@ -10,7 +10,7 @@ if [[ -d ".github/workflows" ]]; then
   exit 1
 fi
 
-LEAK_RE='/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+'
+LEAK_RE='/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+|[A-Za-z]:/Users/[A-Za-z0-9_.-]+'
 if grep -rnEI \
   --exclude-dir=.git \
   --exclude=.git \
@@ -41,10 +41,16 @@ mkdir -p build
 PYTHONPATH=. python3 silicon/kernel_deseq2.py
 
 echo "=== Gate 4: Compile build/c_deseq2 ==="
-clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/deseq2.c -lm -o build/c_deseq2
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/deseq2.c -lm -o build/c_deseq2
+elif command -v clang >/dev/null 2>&1; then
+  clang -O3 -march=native -Wall -Wextra -Werror baselines/c/deseq2.c -lm -o build/c_deseq2
+else
+  gcc -O3 -march=native -Wall -Wextra -Werror baselines/c/deseq2.c -lm -o build/c_deseq2
+fi
 
 echo "=== Gate 5: Ruff lint ==="
-uvx ruff check silicon/ baselines/python/ benchmarks/ tests/
+uvx ruff check silicon/ baselines/python/ benchmarks/ scripts/ tests/
 
 echo "=== Gate 6: Pytest suite ==="
 PYTHONPATH=. "${check_env[@]}" python -m pytest -q

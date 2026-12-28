@@ -7,15 +7,16 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
-from pydeseq2.dds import DeseqDataSet
-from pydeseq2.ds import DeseqStats
 
 MAGIC = b"C2SDEQ01"
+MAX_DIM = 1 << 55
 
 
 def read_c2sdeq01(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Read (X, K) from a C2SDEQ01 binary file."""
+    """Read and validate (X, K) from a C2SDEQ01 binary file."""
+    file_size = path.stat().st_size
+    if file_size < 32:
+        raise ValueError(f"Truncated header in {path} ({file_size} bytes)")
     with path.open("rb") as fh:
         hdr = fh.read(32)
         if len(hdr) != 32:
@@ -23,10 +24,27 @@ def read_c2sdeq01(path: Path) -> tuple[np.ndarray, np.ndarray]:
         magic, g_count, m_count, p_count = struct.unpack("<8sQQQ", hdr)
         if magic != MAGIC:
             raise ValueError(f"Unexpected magic {magic!r} in {path}")
-        if p_count != 2:
-            raise ValueError(f"Expected P=2 design columns, got {p_count}")
-        x_mat = np.fromfile(fh, dtype=np.float64, count=m_count * p_count).reshape(m_count, p_count)
-        k_mat = np.fromfile(fh, dtype=np.uint32, count=g_count * m_count).reshape(g_count, m_count)
+        if g_count < 1 or m_count < 3 or p_count != 2 or g_count >= MAX_DIM or m_count >= MAX_DIM:
+            raise ValueError(
+                f"Unsupported dimensions G={g_count}, M={m_count}, P={p_count} in {path}"
+            )
+        expected_size = 32 + 16 * m_count + 4 * g_count * m_count
+        if file_size != expected_size:
+            raise ValueError(
+                f"File size mismatch in {path}: got {file_size} bytes, expected {expected_size}"
+            )
+        x_mat = np.fromfile(fh, dtype="<f8", count=m_count * p_count).reshape(m_count, p_count)
+        k_mat = np.fromfile(fh, dtype="<u4", count=g_count * m_count).reshape(g_count, m_count)
+
+    if not np.all(x_mat[:, 0] == 1.0):
+        raise ValueError(f"Design intercept column must be identically 1.0 in {path}")
+    x1 = x_mat[:, 1]
+    if not np.all((x1 == 0.0) | (x1 == 1.0)):
+        raise ValueError(f"Design condition column must contain only 0.0 or 1.0 in {path}")
+    n0 = int(np.sum(x1 == 0.0))
+    n1 = int(np.sum(x1 == 1.0))
+    if n0 == 0 or n1 == 0:
+        raise ValueError(f"Both design groups must have at least one sample in {path}")
     return x_mat, k_mat
 
 
@@ -34,6 +52,10 @@ def main() -> int:
     if len(sys.argv) < 2 or len(sys.argv) > 3:
         print(f"Usage: {sys.argv[0]} <input.bin> [n_cpus]", file=sys.stderr)
         return 1
+
+    import pandas as pd
+    from pydeseq2.dds import DeseqDataSet
+    from pydeseq2.ds import DeseqStats
 
     input_path = Path(sys.argv[1])
     n_cpus = int(sys.argv[2]) if len(sys.argv) == 3 else 1
